@@ -1,0 +1,366 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>MegaSync Vault</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="titlebar" id="titlebar">
+      <div class="titlebar-drag" id="dragRegion">
+        <div class="brand-mark" aria-hidden="true">
+          <img src="brand.png" alt="">
+        </div>
+        <div class="brand-name">
+          <span class="brand-title">MegaSync Vault</span>
+          <span class="brand-sub" id="titleStatus">Up to date</span>
+        </div>
+      </div>
+      <div class="titlebar-spacer"></div>
+      <div class="window-controls" aria-label="Window controls">
+        <button class="wc" id="winMin" aria-label="Minimize" title="Minimize"><span class="glyph">&#xE921;</span></button>
+        <button class="wc" id="winMax" aria-label="Maximize" title="Maximize"><span class="glyph" id="winMaxGlyph">&#xE922;</span></button>
+        <button class="wc wc-close" id="winClose" aria-label="Close" title="Close"><span class="glyph">&#xE8BB;</span></button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="sidebar">
+        <nav class="nav" aria-label="Main">
+          <button class="nav-item active" data-page="dashboard">
+            <span class="glyph">&#xE80F;</span><span>Dashboard</span>
+          </button>
+          <button class="nav-item" data-page="files">
+            <span class="glyph">&#xE8B7;</span><span>Files & versions</span>
+          </button>
+          <button class="nav-item" data-page="settings">
+            <span class="glyph">&#xE713;</span><span>Settings</span>
+          </button>
+          <button class="nav-item" data-page="account">
+            <span class="glyph">&#xE77B;</span><span>Account</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-foot">
+          <div class="account-pill" id="accountPill">
+            <span class="dot dot-off" id="accountDot"></span>
+            <div class="account-pill-text">
+              <div class="account-pill-label" id="accountLabel">Not signed in</div>
+              <div class="account-pill-sub">MEGA account</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <!-- DASHBOARD -->
+        <section class="page active" id="page-dashboard">
+          <div class="page-head">
+            <div>
+              <p class="eyebrow">Overview</p>
+              <h1>Backup status</h1>
+              <p class="lede">Your files are backed up to MEGA as normal files, with version history you control.</p>
+            </div>
+            <div class="page-actions">
+              <button class="btn secondary" id="btnScanNow"><span class="glyph">&#xE72C;</span><span>Scan now</span></button>
+              <button class="btn secondary" id="btnPauseResume"><span class="glyph" id="pauseGlyph">&#xE769;</span><span id="pauseLabel">Pause</span></button>
+              <button class="btn primary" id="btnAddFolderTop"><span class="glyph">&#xE710;</span><span>Add folder</span></button>
+            </div>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-card">
+              <div class="stat-icon"><span class="glyph">&#xE895;</span></div>
+              <div class="stat-body">
+                <div class="stat-label">Sync state</div>
+                <div class="stat-value" id="statStatus">Idle</div>
+                <div class="stat-meta" id="statLastSync">Last sync: never</div>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon"><span class="glyph">&#xE8B7;</span></div>
+              <div class="stat-body">
+                <div class="stat-label">Watched folders</div>
+                <div class="stat-value" id="statFolders">0</div>
+                <div class="stat-meta">Backing up locally changed files</div>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon"><span class="glyph">&#xEA6A;</span></div>
+              <div class="stat-body">
+                <div class="stat-label">Pending items</div>
+                <div class="stat-value" id="statPending">0</div>
+                <div class="stat-meta">Waiting for cooldown or upload</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Watched folders</h2>
+                  <p class="panel-sub">Local folders mirrored into your MEGA backup.</p>
+                </div>
+                <button class="btn subtle" id="btnAddFolder"><span class="glyph">&#xE710;</span><span>Add folder</span></button>
+              </div>
+              <div class="folder-list" id="folderList">
+                <div class="empty-state" id="foldersEmpty">
+                  <span class="glyph empty-glyph">&#xE8B7;</span>
+                  <div class="empty-title">No folders yet</div>
+                  <div class="empty-text">Add a folder to start backing it up to MEGA.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Recent activity</h2>
+                  <p class="panel-sub">Latest backup and version events.</p>
+                </div>
+              </div>
+              <div class="activity-list" id="activityList">
+                <div class="empty-state small" id="activityEmpty">
+                  <div class="empty-title">No activity yet</div>
+                  <div class="empty-text">Events will appear here as files sync.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- FILES / VERSIONS -->
+        <section class="page" id="page-files">
+          <div class="page-head">
+            <div>
+              <p class="eyebrow">History</p>
+              <h1>Files & versions</h1>
+              <p class="lede">Browse backed-up files, restore a version, or rewind a folder to a point in time.</p>
+            </div>
+          </div>
+
+          <div class="panel-grid two-col">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Backed-up files</h2>
+                  <p class="panel-sub">Select a watched folder to browse its tracked files.</p>
+                </div>
+                <div class="inline-controls">
+                  <select id="fileFolderSelect" class="select"></select>
+                  <button class="btn subtle" id="btnRefreshFiles" title="Refresh"><span class="glyph">&#xE72C;</span></button>
+                </div>
+              </div>
+              <div class="file-list" id="fileList">
+                <div class="empty-state small" id="filesEmpty">
+                  <div class="empty-title">No files loaded</div>
+                  <div class="empty-text">Pick a folder and refresh.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Version history</h2>
+                  <p class="panel-sub" id="versionsSub">Select a file to see its versions.</p>
+                </div>
+              </div>
+              <div class="version-list" id="versionList">
+                <div class="empty-state small" id="versionsEmpty">
+                  <div class="empty-title">No file selected</div>
+                  <div class="empty-text">Versions will appear here.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel rewind-panel">
+            <div class="panel-head">
+              <div>
+                <h2>Rewind a folder</h2>
+                <p class="panel-sub">Restore the latest version of each file as it existed at or before a chosen time. Files are restored as copies to a folder you choose.</p>
+              </div>
+            </div>
+            <div class="rewind-row">
+              <label class="field">
+                <span class="field-label">Folder</span>
+                <select id="rewindFolderSelect" class="select"></select>
+              </label>
+              <label class="field">
+                <span class="field-label">Date and time (local)</span>
+                <input id="rewindDate" class="input" type="datetime-local" />
+              </label>
+              <div class="field field-action">
+                <span class="field-label">&nbsp;</span>
+                <button class="btn primary" id="btnRewind"><span class="glyph">&#xE81C;</span><span>Rewind to date</span></button>
+              </div>
+            </div>
+            <div class="hint" id="rewindHint">This restores copies; it does not overwrite your watched folder.</div>
+          </div>
+        </section>
+
+        <!-- SETTINGS -->
+        <section class="page" id="page-settings">
+          <div class="page-head">
+            <div>
+              <p class="eyebrow">Preferences</p>
+              <h1>Settings</h1>
+              <p class="lede">Control how often versions are created, what gets excluded, and how long history is kept.</p>
+            </div>
+            <div class="page-actions">
+              <button class="btn primary" id="btnSaveSettings"><span class="glyph">&#xE74E;</span><span>Save settings</span></button>
+            </div>
+          </div>
+
+          <div class="settings-grid">
+            <div class="panel">
+              <div class="panel-head"><div><h2>Versioning</h2><p class="panel-sub">Realtime detection with controlled snapshot frequency.</p></div></div>
+              <div class="form-grid">
+                <label class="field">
+                  <span class="field-label">Stable-file debounce (seconds)</span>
+                  <input id="setDebounce" class="input" type="number" min="5" max="3600" />
+                  <span class="field-help">Wait after the last write before snapshotting.</span>
+                </label>
+                <label class="field">
+                  <span class="field-label">Snapshot cooldown (minutes)</span>
+                  <input id="setCooldown" class="input" type="number" min="1" max="1440" />
+                  <span class="field-help">Minimum time between history snapshots per file.</span>
+                </label>
+                <label class="field">
+                  <span class="field-label">Recent versions per day</span>
+                  <input id="setRecentPerDay" class="input" type="number" min="1" max="500" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Daily retention (days)</span>
+                  <input id="setRetentionDays" class="input" type="number" min="1" max="3650" />
+                  <span class="field-help">Keep one daily checkpoint per file for this many days.</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head"><div><h2>Transfers & storage</h2><p class="panel-sub">MEGA upload behavior and remote root.</p></div></div>
+              <div class="form-grid">
+                <label class="field">
+                  <span class="field-label">Max concurrent uploads</span>
+                  <input id="setConcurrency" class="input" type="number" min="1" max="8" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Remote root folder</span>
+                  <input id="setRemoteRoot" class="input" type="text" />
+                  <span class="field-help">Where backups are stored in MEGA.</span>
+                </label>
+                <label class="toggle-field">
+                  <input id="setBackupExeDll" type="checkbox" class="toggle-input" />
+                  <span class="toggle-ui"></span>
+                  <span class="toggle-text">
+                    <span class="field-label">Back up .exe and .dll files</span>
+                    <span class="field-help">Build folders are excluded by default; this controls loose executables/libraries.</span>
+                  </span>
+                </label>
+                <label class="toggle-field">
+                  <input id="setStartMinimized" type="checkbox" class="toggle-input" />
+                  <span class="toggle-ui"></span>
+                  <span class="toggle-text">
+                    <span class="field-label">Start minimized to tray</span>
+                    <span class="field-help">Open in the background when the app starts.</span>
+                  </span>
+                </label>
+                <label class="toggle-field">
+                  <input id="setStartWithWindows" type="checkbox" class="toggle-input" />
+                  <span class="toggle-ui"></span>
+                  <span class="toggle-text">
+                    <span class="field-label">Start with Windows</span>
+                    <span class="field-help">Launch MegaSync Vault automatically when you sign in.</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="panel panel-wide">
+              <div class="panel-head"><div><h2>Exclusions</h2><p class="panel-sub">Comma-separated folder names and wildcard patterns to skip.</p></div></div>
+              <div class="form-grid">
+                <label class="field field-full">
+                  <span class="field-label">Excluded folders</span>
+                  <textarea id="setExcludeFolders" class="input textarea" rows="3"></textarea>
+                </label>
+                <label class="field field-full">
+                  <span class="field-label">Excluded file patterns</span>
+                  <textarea id="setExcludePatterns" class="input textarea" rows="3"></textarea>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ACCOUNT -->
+        <section class="page" id="page-account">
+          <div class="page-head">
+            <div>
+              <p class="eyebrow">MEGA connection</p>
+              <h1>Account</h1>
+              <p class="lede">Sign in with your MEGA email and password, or use a session token. Credentials are protected with Windows DPAPI.</p>
+            </div>
+          </div>
+
+          <div class="panel-grid">
+            <div class="panel">
+              <div class="panel-head"><div><h2>Email and password</h2><p class="panel-sub">The app stores credentials encrypted locally for automatic reconnect.</p></div></div>
+              <div class="form-stack">
+                <label class="field">
+                  <span class="field-label">Email</span>
+                  <input id="loginEmail" class="input" type="email" autocomplete="username" placeholder="you@example.com" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Password</span>
+                  <input id="loginPassword" class="input" type="password" autocomplete="current-password" placeholder="MEGA password" />
+                </label>
+                <div class="form-actions">
+                  <button class="btn primary" id="btnLogin"><span class="glyph">&#xE785;</span><span>Sign in</span></button>
+                  <button class="btn secondary" id="btnLogout"><span class="glyph">&#xF3B1;</span><span>Sign out</span></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head"><div><h2>Session token</h2><p class="panel-sub">Advanced option if you prefer signing in with a MEGA session.</p></div></div>
+              <div class="form-stack">
+                <label class="field">
+                  <span class="field-label">Email (optional label)</span>
+                  <input id="sessionEmail" class="input" type="email" placeholder="you@example.com" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Session token</span>
+                  <textarea id="sessionToken" class="input textarea" rows="5" placeholder="Paste session token JSON/string"></textarea>
+                </label>
+                <div class="form-actions">
+                  <button class="btn secondary" id="btnLoginSession"><span class="glyph">&#xE8D7;</span><span>Use session</span></button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><div><h2>Connection status</h2><p class="panel-sub">Current account and local app details.</p></div></div>
+            <div class="status-rows">
+              <div class="status-row"><span class="status-k">Signed in</span><span class="status-v" id="acctSignedIn">No</span></div>
+              <div class="status-row"><span class="status-k">Email</span><span class="status-v" id="acctEmail">-</span></div>
+              <div class="status-row"><span class="status-k">Remote root</span><span class="status-v" id="acctRemote">/Apps/MegaSyncVault</span></div>
+              <div class="status-row"><span class="status-k">Log file</span><span class="status-v status-v-action"><span id="acctLog">-</span> <button class="link-btn" id="btnOpenLogs">Open logs folder</button></span></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast-wrap" id="toastWrap" aria-live="polite"></div>
+  <script src="icons.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,479 @@
+﻿using System;
+using System.Collections.Generic;
+using Microsoft.Data.Sqlite;
+using Newtonsoft.Json;
+
+namespace MegaSyncVault.Core;
+
+public sealed class StateStore
+{
+    private readonly string _cs;
+    private readonly object _lock = new();
+
+    public StateStore(string dbPath)
+    {
+        _cs = new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString();
+        Init();
+    }
+
+    private SqliteConnection Open()
+    {
+        var c = new SqliteConnection(_cs);
+        c.Open();
+        using (var cmd = c.CreateCommand()) { cmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"; cmd.ExecuteNonQuery(); }
+        return c;
+    }
+
+    private void Init()
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = @"
+CREATE TABLE IF NOT EXISTS settings_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS watched_folders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  local_path TEXT NOT NULL UNIQUE,
+  remote_root TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  mode TEXT NOT NULL DEFAULT 'backup'
+);
+CREATE TABLE IF NOT EXISTS files(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  folder_id INTEGER NOT NULL,
+  rel_path TEXT NOT NULL,
+  state TEXT NOT NULL,
+  size INTEGER NOT NULL DEFAULT 0,
+  last_write_utc TEXT,
+  last_hash TEXT,
+  last_snapshot_hash TEXT,
+  last_snapshot_utc TEXT,
+  next_snapshot_allowed_utc TEXT,
+  pending_snapshot INTEGER NOT NULL DEFAULT 0,
+  remote_current_node_id TEXT,
+  deleted_local_utc TEXT,
+  updated_utc TEXT,
+  UNIQUE(folder_id, rel_path),
+  FOREIGN KEY(folder_id) REFERENCES watched_folders(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS versions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  file_id INTEGER NOT NULL,
+  created_utc TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  remote_node_id TEXT NOT NULL DEFAULT '',
+  remote_path TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL,
+  is_daily_checkpoint INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS jobs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_run_utc TEXT NOT NULL,
+  last_error TEXT
+);
+CREATE TABLE IF NOT EXISTS activity(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  time_utc TEXT NOT NULL,
+  level TEXT NOT NULL,
+  message TEXT NOT NULL,
+  path TEXT
+);
+CREATE TABLE IF NOT EXISTS auth(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  email TEXT,
+  password_protected TEXT,
+  session_protected TEXT
+);
+INSERT OR IGNORE INTO auth(id,email,password_protected,session_protected) VALUES(1,NULL,NULL,NULL);
+";
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public AppSettings LoadSettings()
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT value FROM settings_kv WHERE key='app_settings'";
+            var v = cmd.ExecuteScalar() as string;
+            if (string.IsNullOrWhiteSpace(v)) return new AppSettings();
+            return JsonConvert.DeserializeObject<AppSettings>(v) ?? new AppSettings();
+        }
+    }
+
+    public void SaveSettings(AppSettings s)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "INSERT INTO settings_kv(key,value) VALUES('app_settings',@v) ON CONFLICT(key) DO UPDATE SET value=@v";
+            cmd.Parameters.AddWithValue("@v", JsonConvert.SerializeObject(s));
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void SaveAuth(string? email, string? passwordPlain, string? sessionPlain)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE auth SET email=@e, password_protected=@p, session_protected=@s WHERE id=1";
+            cmd.Parameters.AddWithValue("@e", (object?)email ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@p", (object?) (passwordPlain == null ? null : Dpapi.Protect(passwordPlain)) ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@s", (object?) (sessionPlain == null ? null : Dpapi.Protect(sessionPlain)) ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public (string? email, string? password, string? session) LoadAuth()
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT email,password_protected,session_protected FROM auth WHERE id=1";
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return (null, null, null);
+            return (r.IsDBNull(0)?null:r.GetString(0), Dpapi.Unprotect(r.IsDBNull(1)?null:r.GetString(1)), Dpapi.Unprotect(r.IsDBNull(2)?null:r.GetString(2)));
+        }
+    }
+
+    public void ClearAuth()
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE auth SET password_protected=NULL, session_protected=NULL WHERE id=1";
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<WatchedFolder> GetFolders()
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id,local_path,remote_root,enabled,mode FROM watched_folders ORDER BY id";
+            using var r = cmd.ExecuteReader();
+            var list = new List<WatchedFolder>();
+            while (r.Read()) list.Add(new WatchedFolder { Id = r.GetInt64(0), LocalPath = r.GetString(1), RemoteRoot = r.GetString(2), Enabled = r.GetInt64(3) == 1, Mode = r.GetString(4) });
+            return list;
+        }
+    }
+
+    public WatchedFolder AddFolder(string localPath, string remoteRoot)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "INSERT OR IGNORE INTO watched_folders(local_path,remote_root,enabled,mode) VALUES(@p,@r,1,'backup'); SELECT id,local_path,remote_root,enabled,mode FROM watched_folders WHERE local_path=@p";
+            cmd.Parameters.AddWithValue("@p", localPath);
+            cmd.Parameters.AddWithValue("@r", remoteRoot);
+            using var r = cmd.ExecuteReader();
+            r.Read();
+            return new WatchedFolder { Id = r.GetInt64(0), LocalPath = r.GetString(1), RemoteRoot = r.GetString(2), Enabled = r.GetInt64(3) == 1, Mode = r.GetString(4) };
+        }
+    }
+
+    public void RemoveFolder(long id)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "DELETE FROM watched_folders WHERE id=@id";
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void AddActivity(string level, string message, string? path = null)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "INSERT INTO activity(time_utc,level,message,path) VALUES(@t,@l,@m,@p); DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY id DESC LIMIT 500);";
+            cmd.Parameters.AddWithValue("@t", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("@l", level);
+            cmd.Parameters.AddWithValue("@m", message);
+            cmd.Parameters.AddWithValue("@p", (object?)path ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<ActivityItem> RecentActivity(int limit = 50)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT time_utc,level,message,path FROM activity ORDER BY id DESC LIMIT @n";
+            cmd.Parameters.AddWithValue("@n", limit);
+            using var r = cmd.ExecuteReader();
+            var list = new List<ActivityItem>();
+            while (r.Read()) list.Add(new ActivityItem { TimeUtc = r.GetString(0), Level = r.GetString(1), Message = r.GetString(2), Path = r.IsDBNull(3)?null:r.GetString(3) });
+            return list;
+        }
+    }
+
+    public FileRecord? GetFile(long folderId, string relPath)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT * FROM files WHERE folder_id=@f AND rel_path=@p";
+            cmd.Parameters.AddWithValue("@f", folderId);
+            cmd.Parameters.AddWithValue("@p", relPath);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return null;
+            return ReadFile(r);
+        }
+    }
+
+    public FileRecord? GetFileById(long id)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT * FROM files WHERE id=@id";
+            cmd.Parameters.AddWithValue("@id", id);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return null;
+            return ReadFile(r);
+        }
+    }
+
+    public List<FileRecord> ListFiles(long folderId, int limit = 500)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT * FROM files WHERE folder_id=@f ORDER BY rel_path LIMIT @n";
+            cmd.Parameters.AddWithValue("@f", folderId);
+            cmd.Parameters.AddWithValue("@n", limit);
+            using var r = cmd.ExecuteReader();
+            var list = new List<FileRecord>();
+            while (r.Read()) list.Add(ReadFile(r));
+            return list;
+        }
+    }
+
+    public FileRecord UpsertFile(FileRecord f)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = @"
+INSERT INTO files(folder_id,rel_path,state,size,last_write_utc,last_hash,last_snapshot_hash,last_snapshot_utc,next_snapshot_allowed_utc,pending_snapshot,remote_current_node_id,deleted_local_utc,updated_utc)
+VALUES(@folder,@rel,@state,@size,@lw,@hash,@shash,@ssutc,@next,@pending,@remote,@del,@upd)
+ON CONFLICT(folder_id,rel_path) DO UPDATE SET
+ state=excluded.state,size=excluded.size,last_write_utc=excluded.last_write_utc,last_hash=excluded.last_hash,
+ last_snapshot_hash=excluded.last_snapshot_hash,last_snapshot_utc=excluded.last_snapshot_utc,next_snapshot_allowed_utc=excluded.next_snapshot_allowed_utc,
+ pending_snapshot=excluded.pending_snapshot,remote_current_node_id=excluded.remote_current_node_id,deleted_local_utc=excluded.deleted_local_utc,updated_utc=excluded.updated_utc;
+SELECT * FROM files WHERE folder_id=@folder AND rel_path=@rel;";
+            BindFile(cmd, f);
+            using var r = cmd.ExecuteReader();
+            r.Read();
+            return ReadFile(r);
+        }
+    }
+
+    public void MarkDeleted(long fileId)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE files SET state=@s, deleted_local_utc=@d, updated_utc=@u WHERE id=@id";
+            cmd.Parameters.AddWithValue("@s", FileState.DeletedLocal.ToString());
+            cmd.Parameters.AddWithValue("@d", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("@u", DateTime.UtcNow.ToString("o"));
+            cmd.Parameters.AddWithValue("@id", fileId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void AddVersion(VersionRecord v)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = @"INSERT INTO versions(file_id,created_utc,hash,size,remote_node_id,remote_path,reason,is_daily_checkpoint)
+VALUES(@fid,@c,@h,@s,@nid,@rp,@reason,@daily)";
+            cmd.Parameters.AddWithValue("@fid", v.FileId);
+            cmd.Parameters.AddWithValue("@c", v.CreatedUtc.ToString("o"));
+            cmd.Parameters.AddWithValue("@h", v.Hash);
+            cmd.Parameters.AddWithValue("@s", v.Size);
+            cmd.Parameters.AddWithValue("@nid", v.RemoteNodeId);
+            cmd.Parameters.AddWithValue("@rp", v.RemotePath);
+            cmd.Parameters.AddWithValue("@reason", v.Reason);
+            cmd.Parameters.AddWithValue("@daily", v.IsDailyCheckpoint ? 1 : 0);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<VersionRecord> ListVersions(long fileId, int limit = 200)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id,file_id,created_utc,hash,size,remote_node_id,remote_path,reason,is_daily_checkpoint FROM versions WHERE file_id=@id ORDER BY created_utc DESC LIMIT @n";
+            cmd.Parameters.AddWithValue("@id", fileId);
+            cmd.Parameters.AddWithValue("@n", limit);
+            using var r = cmd.ExecuteReader();
+            var list = new List<VersionRecord>();
+            while (r.Read()) list.Add(new VersionRecord {
+                Id=r.GetInt64(0), FileId=r.GetInt64(1), CreatedUtc=DateTime.Parse(r.GetString(2),null,System.Globalization.DateTimeStyles.RoundtripKind),
+                Hash=r.GetString(3), Size=r.GetInt64(4), RemoteNodeId=r.GetString(5), RemotePath=r.GetString(6), Reason=r.GetString(7), IsDailyCheckpoint=r.GetInt64(8)==1
+            });
+            return list;
+        }
+    }
+
+    public VersionRecord? GetVersionById(long versionId)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id,file_id,created_utc,hash,size,remote_node_id,remote_path,reason,is_daily_checkpoint FROM versions WHERE id=@id";
+            cmd.Parameters.AddWithValue("@id", versionId);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return null;
+            return new VersionRecord { Id=r.GetInt64(0), FileId=r.GetInt64(1), CreatedUtc=DateTime.Parse(r.GetString(2),null,System.Globalization.DateTimeStyles.RoundtripKind), Hash=r.GetString(3), Size=r.GetInt64(4), RemoteNodeId=r.GetString(5), RemotePath=r.GetString(6), Reason=r.GetString(7), IsDailyCheckpoint=r.GetInt64(8)==1 };
+        }
+    }
+
+    public VersionRecord? GetLatestVersionOnOrBefore(long fileId, DateTime utc)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id,file_id,created_utc,hash,size,remote_node_id,remote_path,reason,is_daily_checkpoint FROM versions WHERE file_id=@id AND created_utc<=@t ORDER BY created_utc DESC LIMIT 1";
+            cmd.Parameters.AddWithValue("@id", fileId);
+            cmd.Parameters.AddWithValue("@t", utc.ToString("o"));
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return null;
+            return new VersionRecord { Id=r.GetInt64(0), FileId=r.GetInt64(1), CreatedUtc=DateTime.Parse(r.GetString(2),null,System.Globalization.DateTimeStyles.RoundtripKind), Hash=r.GetString(3), Size=r.GetInt64(4), RemoteNodeId=r.GetString(5), RemotePath=r.GetString(6), Reason=r.GetString(7), IsDailyCheckpoint=r.GetInt64(8)==1 };
+        }
+    }
+
+    public int CountVersions(long fileId)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT COUNT(*) FROM versions WHERE file_id=@id";
+            cmd.Parameters.AddWithValue("@id", fileId);
+            return Convert.ToInt32(cmd.ExecuteScalar());
+        }
+    }
+
+
+    public void DeleteVersion(long versionId)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "DELETE FROM versions WHERE id=@id";
+            cmd.Parameters.AddWithValue("@id", versionId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public void DeleteFile(long id)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "DELETE FROM versions WHERE file_id=@id; DELETE FROM files WHERE id=@id";
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    public List<FileRecord> ListAllFiles()
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT * FROM files ORDER BY rel_path";
+            using var r = cmd.ExecuteReader();
+            var list = new List<FileRecord>();
+            while (r.Read()) list.Add(ReadFile(r));
+            return list;
+        }
+    }
+
+    public List<FileRecord> ListPendingDueFiles(DateTime utcNow)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT * FROM files WHERE pending_snapshot=1";
+            using var r = cmd.ExecuteReader();
+            var list = new List<FileRecord>();
+            while (r.Read()) list.Add(ReadFile(r));
+            return list.Where(f => f.NextSnapshotAllowedUtc == null || f.NextSnapshotAllowedUtc <= utcNow).ToList();
+        }
+    }
+    private static void BindFile(SqliteCommand cmd, FileRecord f)
+    {
+        cmd.Parameters.AddWithValue("@folder", f.FolderId);
+        cmd.Parameters.AddWithValue("@rel", f.RelPath);
+        cmd.Parameters.AddWithValue("@state", f.State.ToString());
+        cmd.Parameters.AddWithValue("@size", f.Size);
+        cmd.Parameters.AddWithValue("@lw", f.LastWriteUtcTicks == 0 ? DBNull.Value : new DateTime(f.LastWriteUtcTicks, DateTimeKind.Utc).ToString("o"));
+        cmd.Parameters.AddWithValue("@hash", (object?)f.LastHash ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@shash", (object?)f.LastSnapshotHash ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@ssutc", f.LastSnapshotUtc == null ? DBNull.Value : f.LastSnapshotUtc.Value.ToString("o"));
+        cmd.Parameters.AddWithValue("@next", f.NextSnapshotAllowedUtc == null ? DBNull.Value : f.NextSnapshotAllowedUtc.Value.ToString("o"));
+        cmd.Parameters.AddWithValue("@pending", f.PendingSnapshot ? 1 : 0);
+        cmd.Parameters.AddWithValue("@remote", (object?)f.RemoteCurrentNodeId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@del", f.DeletedLocalUtc == null ? DBNull.Value : f.DeletedLocalUtc.Value.ToString("o"));
+        cmd.Parameters.AddWithValue("@upd", DateTime.UtcNow.ToString("o"));
+    }
+
+    private static FileRecord ReadFile(SqliteDataReader r)
+    {
+        // columns in SELECT * order from table def: id,folder_id,rel_path,state,size,last_write_utc,last_hash,last_snapshot_hash,last_snapshot_utc,next_snapshot_allowed_utc,pending_snapshot,remote_current_node_id,deleted_local_utc,updated_utc
+        DateTime? ParseDt(int i) => r.IsDBNull(i) ? null : DateTime.Parse(r.GetString(i), null, System.Globalization.DateTimeStyles.RoundtripKind);
+        long ParseTicks(int i) => r.IsDBNull(i) ? 0 : DateTime.Parse(r.GetString(i), null, System.Globalization.DateTimeStyles.RoundtripKind).Ticks;
+        return new FileRecord {
+            Id = r.GetInt64(0), FolderId = r.GetInt64(1), RelPath = r.GetString(2),
+            State = Enum.TryParse<FileState>(r.GetString(3), out var st) ? st : FileState.New,
+            Size = r.GetInt64(4), LastWriteUtcTicks = ParseTicks(5),
+            LastHash = r.IsDBNull(6)?null:r.GetString(6), LastSnapshotHash = r.IsDBNull(7)?null:r.GetString(7),
+            LastSnapshotUtc = ParseDt(8), NextSnapshotAllowedUtc = ParseDt(9), PendingSnapshot = r.GetInt64(10)==1,
+            RemoteCurrentNodeId = r.IsDBNull(11)?null:r.GetString(11), DeletedLocalUtc = ParseDt(12), UpdatedUtc = ParseDt(13)
+        };
+    }
+}
+
