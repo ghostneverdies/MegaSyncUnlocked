@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using Microsoft.Data.Sqlite;
 using Newtonsoft.Json;
 
-namespace MegaSyncVault.Core;
+namespace MegaSyncUnlocked.Core;
 
 public sealed class StateStore
 {
@@ -377,6 +377,22 @@ VALUES(@fid,@c,@h,@s,@nid,@rp,@reason,@daily)";
             using var r = cmd.ExecuteReader();
             if (!r.Read()) return null;
             return new VersionRecord { Id=r.GetInt64(0), FileId=r.GetInt64(1), CreatedUtc=DateTime.Parse(r.GetString(2),null,System.Globalization.DateTimeStyles.RoundtripKind), Hash=r.GetString(3), Size=r.GetInt64(4), RemoteNodeId=r.GetString(5), RemotePath=r.GetString(6), Reason=r.GetString(7), IsDailyCheckpoint=r.GetInt64(8)==1 };
+        }
+    }
+
+    public (int files, int versions) FolderCounts(long folderId)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = @"SELECT
+ (SELECT COUNT(*) FROM files WHERE folder_id=@f),
+ (SELECT COUNT(*) FROM versions v JOIN files fl ON fl.id=v.file_id WHERE fl.folder_id=@f)";
+            cmd.Parameters.AddWithValue("@f", folderId);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return (0, 0);
+            return (r.GetInt32(0), r.GetInt32(1));
         }
     }
 

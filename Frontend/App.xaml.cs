@@ -4,10 +4,10 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Media.Imaging;
 using H.NotifyIcon;
-using MegaSyncVault.Core;
-using MegaSyncVault.Frontend;
+using MegaSyncUnlocked.Core;
+using MegaSyncUnlocked.Frontend;
 
-namespace MegaSyncVault;
+namespace MegaSyncUnlocked;
 
 public partial class App : Application
 {
@@ -19,15 +19,17 @@ public partial class App : Application
     private MegaStore? _mega;
     private SyncEngine? _engine;
     private AppSettings? _settings;
+    private Wpf.Ui.Controls.SymbolIcon? _trayStatusIcon;
+    private System.Windows.Controls.TextBlock? _trayStatusText;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
         bool createdNew;
-        _mutex = new Mutex(true, "MegaSyncVault.SingleInstance", out createdNew);
+        _mutex = new Mutex(true, "MegaSyncUnlocked.SingleInstance", out createdNew);
         if (!createdNew)
         {
-            MessageBox.Show("MegaSync Vault is already running.", "MegaSync Vault");
+            MessageBox.Show("MegaSyncUnlocked is already running.", "MegaSyncUnlocked");
             Shutdown();
             return;
         }
@@ -55,7 +57,7 @@ public partial class App : Application
                     {
                         Logger.Info("Restoring MEGA session");
                         _mega.LoginWithSession(auth.session!, auth.email);
-                        _db.AddActivity("info", "MEGA session restored", auth.email);
+                        _db.AddActivity("info", "MEGA session restored");
                         Logger.Info("MEGA session restored");
                     }
                 }
@@ -68,7 +70,17 @@ public partial class App : Application
 
             BridgeService.Prewarm();
             _main = new MainWindow(_db, _mega, _engine, _settings);
+
+            if (!IsWebView2Available())
+            {
+                Logger.Warn("WebView2 Runtime not available");
+                _main.Show();
+                _main.ShowWebView2MissingDialog();
+                return;
+            }
+
             _popup = new TrayPopupWindow(_db, _mega, _engine, _settings, () => _main.ShowFromTray());
+            _ = _popup.WarmUpAsync();
 
             SetupTray();
             _engine.Start();
@@ -88,16 +100,22 @@ public partial class App : Application
         catch (Exception ex)
         {
             Logger.Error("Startup failed", ex);
-            MessageBox.Show("Startup failed: " + ex.Message, "MegaSync Vault", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show("Startup failed: " + ex.Message, "MegaSyncUnlocked", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown();
         }
+    }
+
+    private static bool IsWebView2Available()
+    {
+        try { return !string.IsNullOrWhiteSpace(Microsoft.Web.WebView2.Core.CoreWebView2Environment.GetAvailableBrowserVersionString()); }
+        catch { return false; }
     }
 
     private void SetupTray()
     {
         _tray = new TaskbarIcon();
-        _tray.ToolTipText = "MegaSync Vault";
-        _tray.IconSource = LoadIcon("tray-idle.ico");
+        _tray.ToolTipText = "MegaSyncUnlocked";
+        _tray.IconSource = LoadIcon("app.ico");
         _tray.TrayLeftMouseUp += (_, _) => TogglePopup();
         _tray.ContextMenu = BuildTrayMenu();
         _tray.ForceCreate();
@@ -116,15 +134,27 @@ public partial class App : Application
             if (_tray == null || _engine == null) return;
             var status = _engine.GetStatus();
             bool full = Quota.Total > 0 && Quota.Used >= Quota.Total;
-            string icon = status.Status == SyncStatus.Error ? "tray-error.ico" : full ? "tray-warning.ico" : Quota.LoggingIn ? "tray-sync.ico" : status.Status switch
+
+            var (symbol, color, text) = status.Status switch
             {
-                SyncStatus.Error => "tray-error.ico",
-                SyncStatus.Paused => "tray-paused.ico",
-                SyncStatus.Syncing => "tray-sync.ico",
-                _ => "tray-idle.ico"
+                SyncStatus.Error => (Wpf.Ui.Controls.SymbolRegular.ErrorCircle24, "#FF9A9A", status.StatusText),
+                SyncStatus.Paused => (Wpf.Ui.Controls.SymbolRegular.Pause24, "#A8B3BE", status.StatusText),
+                SyncStatus.Syncing => (Wpf.Ui.Controls.SymbolRegular.ArrowSync24, "#FF6B70", status.StatusText),
+                _ => full
+                    ? (Wpf.Ui.Controls.SymbolRegular.Warning24, "#F2C46D", "Storage full")
+                    : (Wpf.Ui.Controls.SymbolRegular.Cloud24, "#7BD88F", status.StatusText)
             };
-            _tray.IconSource = LoadIcon(icon);
-            _tray.ToolTipText = $"MegaSync Vault - {status.StatusText}";
+
+            if (_trayStatusIcon != null)
+            {
+                _trayStatusIcon.Symbol = symbol;
+                _trayStatusIcon.Foreground = new System.Windows.Media.SolidColorBrush(
+                    (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(color));
+            }
+            if (_trayStatusText != null) _trayStatusText.Text = text;
+
+            // A single app icon is used for every state; the status is shown with a WPF-UI glyph badge.
+            _tray.ToolTipText = $"MegaSyncUnlocked - {status.StatusText}";
         }
         catch (Exception ex)
         {
@@ -153,12 +183,83 @@ public partial class App : Application
             return item;
         }
 
-        menu.Items.Add(Mk("Open MegaSync Vault", "\uE8A7", "TrayMenuMuted", () => _main?.ShowFromTray()));
+        menu.Items.Add(BuildTrayStatusHeader());
+        menu.Items.Add(new System.Windows.Controls.Separator { Style = (Style)Resources["TraySeparatorStyle"] });
+
+        menu.Items.Add(Mk("Open MegaSyncUnlocked", "\uE8A7", "TrayMenuMuted", () => _main?.ShowFromTray()));
         menu.Items.Add(Mk("Pause / Resume sync", "\uE769", "TrayMenuMuted", () => { if (_settings != null && _engine != null) _engine.Pause(!_settings.Paused); }));
         menu.Items.Add(Mk("Open logs", "\uE9F9", "TrayMenuMuted", () => { try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = AppConfig.LogDir, UseShellExecute = true }); } catch { } }));
+        menu.Items.Add(Mk("Check for updates", "\uE895", "TrayMenuMuted", () => _ = CheckUpdatesFromTray()));
         menu.Items.Add(new System.Windows.Controls.Separator { Style = (Style)Resources["TraySeparatorStyle"] });
         menu.Items.Add(Mk("Quit", "\uE711", "TrayMenuMuted", Quit));
         return menu;
+    }
+
+    private System.Windows.FrameworkElement BuildTrayStatusHeader()
+    {
+        var icon = new System.Windows.Controls.Image
+        {
+            Source = LoadIcon("app.ico"),
+            Width = 22,
+            Height = 22,
+            Stretch = System.Windows.Media.Stretch.Uniform,
+            SnapsToDevicePixels = true,
+            VerticalAlignment = System.Windows.VerticalAlignment.Center
+        };
+
+        _trayStatusIcon = new Wpf.Ui.Controls.SymbolIcon
+        {
+            Symbol = Wpf.Ui.Controls.SymbolRegular.Cloud24,
+            FontSize = 15,
+            VerticalAlignment = System.Windows.VerticalAlignment.Center
+        };
+
+        _trayStatusText = new System.Windows.Controls.TextBlock
+        {
+            Text = "Idle",
+            FontSize = 12,
+            Margin = new System.Windows.Thickness(6, 0, 0, 0),
+            VerticalAlignment = System.Windows.VerticalAlignment.Center,
+            Foreground = (System.Windows.Media.Brush)Resources["TrayMenuMuted"],
+            TextTrimming = System.Windows.TextTrimming.CharacterEllipsis,
+            MaxWidth = 220
+        };
+
+        var statusRow = new System.Windows.Controls.StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new System.Windows.Thickness(0, 3, 0, 0) };
+        statusRow.Children.Add(_trayStatusIcon);
+        statusRow.Children.Add(_trayStatusText);
+
+        var textColumn = new System.Windows.Controls.StackPanel { Margin = new System.Windows.Thickness(10, 0, 0, 0), VerticalAlignment = System.Windows.VerticalAlignment.Center };
+        textColumn.Children.Add(new System.Windows.Controls.TextBlock
+        {
+            Text = "MegaSyncUnlocked",
+            FontSize = 13,
+            FontWeight = System.Windows.FontWeights.SemiBold,
+            Foreground = (System.Windows.Media.Brush)Resources["TrayMenuFg"]
+        });
+        textColumn.Children.Add(statusRow);
+
+        var row = new System.Windows.Controls.StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = System.Windows.VerticalAlignment.Center };
+        row.Children.Add(icon);
+        row.Children.Add(textColumn);
+
+        return new System.Windows.Controls.Border
+        {
+            Padding = new System.Windows.Thickness(10, 8, 10, 8),
+            Child = row
+        };
+    }
+
+    private async Task CheckUpdatesFromTray()
+    {
+        try
+        {
+            var up = await UpdateService.CheckAsync();
+            if (up == null) { System.Windows.MessageBox.Show("MegaSyncUnlocked is up to date.", "Updates"); return; }
+            await UpdateService.ApplyAsync(up);
+        }
+        catch (InvalidOperationException ex) { System.Windows.MessageBox.Show(ex.Message, "Updates"); }
+        catch (Exception ex) { Logger.Error("Update check failed", ex); System.Windows.MessageBox.Show("Could not check for updates.", "Updates"); }
     }
 
     private void TogglePopup()

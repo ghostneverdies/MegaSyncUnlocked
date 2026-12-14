@@ -2,12 +2,12 @@
 using System.IO;
 using System.Text;
 
-namespace MegaSyncVault.Core;
+namespace MegaSyncUnlocked.Core;
 
 public static class Logger
 {
     private static readonly object _lock = new();
-    private static string DebugPath => Path.Combine(Path.GetTempPath(), "megavault_debug.txt");
+    private static string DebugPath => Path.Combine(Path.GetTempPath(), "megasyncunlocked_debug.txt");
 
     public static void Info(string msg) => Write("INFO", msg);
     public static void Warn(string msg) => Write("WARN", msg);

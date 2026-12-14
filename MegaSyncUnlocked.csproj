@@ -5,8 +5,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
-    <AssemblyName>MegaSyncVault</AssemblyName>
-    <RootNamespace>MegaSyncVault</RootNamespace>
+    <AssemblyName>MegaSyncUnlocked</AssemblyName>
+    <RootNamespace>MegaSyncUnlocked</RootNamespace>
     <ApplicationIcon>Frontend\Assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version>0.1.0</Version>

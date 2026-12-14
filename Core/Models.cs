@@ -1,6 +1,6 @@
 ﻿using System;
 
-namespace MegaSyncVault.Core;
+namespace MegaSyncUnlocked.Core;
 
 public enum SyncStatus { Idle, Syncing, Paused, Error }
 public enum FileState { New, Pending, Syncing, Synced, DeletedLocal, Error, Ignored }
@@ -11,9 +11,11 @@ public sealed class WatchedFolder
 {
     public long Id { get; set; }
     public string LocalPath { get; set; } = "";
-    public string RemoteRoot { get; set; } = "/Apps/MegaSyncVault";
+    public string RemoteRoot { get; set; } = "/Apps/MegaSyncUnlocked";
     public bool Enabled { get; set; } = true;
     public string Mode { get; set; } = "backup";
+    public int FileCount { get; set; }
+    public int VersionCount { get; set; }
 }
 
 public sealed class FileRecord
@@ -68,7 +70,7 @@ public sealed class AppSettings
     public int RecentVersionsPerDay { get; set; } = 20;
     public int DailyRetentionDays { get; set; } = 30;
     public int MaxConcurrentUploads { get; set; } = 2;
-    public string RemoteRoot { get; set; } = "/Apps/MegaSyncVault";
+    public string RemoteRoot { get; set; } = "/Apps/MegaSyncUnlocked";
     public string[] ExcludeFolders { get; set; } = DefaultExcludeFolders;
     public string[] ExcludePatterns { get; set; } = DefaultExcludePatterns;
     public int RecycleDays { get; set; } = 7;
@@ -113,6 +115,8 @@ public sealed class ActivityItem
 public sealed class VersionDto
 {
     public long Id { get; set; }
+    public long FileId { get; set; }
+    public string RelPath { get; set; } = "";
     public string CreatedUtc { get; set; } = "";
     public string Hash { get; set; } = "";
     public long Size { get; set; }

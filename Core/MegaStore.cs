@@ -5,7 +5,7 @@ using System.Linq;
 using CG.Web.MegaApiClient;
 using Newtonsoft.Json;
 
-namespace MegaSyncVault.Core;
+namespace MegaSyncUnlocked.Core;
 
 public sealed class MegaStore
 {

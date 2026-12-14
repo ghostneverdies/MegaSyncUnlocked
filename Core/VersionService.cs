@@ -2,7 +2,7 @@
 using System.IO;
 using System.Linq;
 
-namespace MegaSyncVault.Core;
+namespace MegaSyncUnlocked.Core;
 
 public sealed class VersionService
 {
@@ -108,10 +108,18 @@ public sealed class VersionService
         Logger.Info($"Restored version {versionId} to '{destinationPath}'");
     }
 
-    public int RewindFolderToDate(WatchedFolder folder, DateTime targetUtc, string restoreRoot)
+    public int RewindFolderToDate(WatchedFolder folder, DateTime targetUtc, string restoreRoot, string? prefix = null)
     {
-        Logger.Debug($"RewindFolderToDate folder='{folder.LocalPath}' targetUtc={targetUtc:o} restoreRoot='{restoreRoot}'");
+        Logger.Debug($"RewindFolderToDate folder='{folder.LocalPath}' targetUtc={targetUtc:o} restoreRoot='{restoreRoot}' prefix='{prefix}'");
         var files = _db.ListFiles(folder.Id, 100000);
+        var scope = NormalizePrefix(prefix);
+        if (scope.Length > 0)
+            files = files.Where(f =>
+            {
+                var rel = f.RelPath.Replace('\\', '/');
+                return rel.Equals(scope, StringComparison.OrdinalIgnoreCase)
+                    || rel.StartsWith(scope + "/", StringComparison.OrdinalIgnoreCase);
+            }).ToList();
         int restored = 0;
         foreach (var file in files)
         {
@@ -126,6 +134,9 @@ public sealed class VersionService
         Logger.Info($"Rewind completed restored={restored}");
         return restored;
     }
+
+    public static string NormalizePrefix(string? prefix)
+        => (prefix ?? "").Replace('\\', '/').Trim('/');
 
     private string LocalPathOf(FileRecord f) => Path.Combine((_db.GetFolders().FirstOrDefault(x => x.Id == f.FolderId) ?? throw new InvalidOperationException("The sync folder for this file was removed.")).LocalPath, f.RelPath);
 

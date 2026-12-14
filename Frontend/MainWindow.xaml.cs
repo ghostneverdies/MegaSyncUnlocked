@@ -3,11 +3,11 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
-using MegaSyncVault.Core;
+using MegaSyncUnlocked.Core;
 using Microsoft.Web.WebView2.Core;
 using Newtonsoft.Json.Linq;
 
-namespace MegaSyncVault.Frontend;
+namespace MegaSyncUnlocked.Frontend;
 
 public partial class MainWindow : Window
 {
@@ -18,11 +18,55 @@ public partial class MainWindow : Window
     private BridgeService? _bridge;
     private bool _ready;
     private bool _allowClose;
+    private bool _settingsDirty;
 
     public MainWindow(StateStore db, MegaStore mega, SyncEngine engine, AppSettings settings)
     {
         _db = db; _mega = mega; _engine = engine; _settings = settings;
         InitializeComponent();
+        // WebView2 can stay black until its host window is re-composed. Re-nudge it whenever the
+        // window becomes visible or is restored from minimized/maximized, not only on the first show.
+        IsVisibleChanged += (_, e) =>
+        {
+            if (e.NewValue is true) QueueWebRepaint();
+        };
+        StateChanged += (_, _) =>
+        {
+            if (WindowState is WindowState.Normal or WindowState.Maximized) QueueWebRepaint();
+        };
+        Loaded += (_, _) => QueueWebRepaint();
+    }
+
+    private void QueueWebRepaint()
+        => Dispatcher.BeginInvoke(new Action(ForceWebRepaint), System.Windows.Threading.DispatcherPriority.ContextIdle);
+
+    /// <summary>
+    /// Forcibly recomposes the WebView2 HWND. Toggling visibility re-creates the host window and
+    /// a 1px resize makes DWM lay it out again, which is what fixes the occasional black frame.
+    /// </summary>
+    private void ForceWebRepaint()
+    {
+        if (!IsVisible || WindowState == WindowState.Minimized) return;
+        try
+        {
+            // Hide/show re-composes the host window, and the 1px size change forces WebView2
+            // to lay out its HWND again. Together they clear the occasional black frame.
+            Web.Visibility = Visibility.Hidden;
+            Web.UpdateLayout();
+            Web.Visibility = Visibility.Visible;
+
+            var width = Web.ActualWidth;
+            if (width > 100)
+            {
+                Web.Width = width - 1;
+                Web.UpdateLayout();
+                Web.Width = double.NaN;
+                Web.UpdateLayout();
+            }
+
+            Web.InvalidateVisual();
+        }
+        catch (Exception ex) { Logger.Debug("ForceWebRepaint failed: " + ex.Message); }
     }
 
     public void AllowClose() { _allowClose = true; }
@@ -44,16 +88,8 @@ public partial class MainWindow : Window
             try { version = CoreWebView2Environment.GetAvailableBrowserVersionString(); } catch { version = null; }
             if (string.IsNullOrWhiteSpace(version))
             {
-                var res = MessageBox.Show(
-                    "MegaSync Vault needs the Microsoft Edge WebView2 Runtime to display its interface.\n\nOpen the download page now?",
-                    "WebView2 Runtime required",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning);
-                if (res == MessageBoxResult.Yes)
-                {
-                    try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = "https://developer.microsoft.com/microsoft-edge/webview2/", UseShellExecute = true }); } catch { }
-                }
-                App.Current.Shutdown();
+                // App.OnStartup shows the WPF-UI ContentDialog and then shuts down.
+                Logger.Warn("WebView2 Runtime not available; waiting for install prompt");
                 return;
             }
 
@@ -67,7 +103,67 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             Logger.Error("MainWindow init failed", ex);
-            MessageBox.Show("Failed to initialize UI: " + ex.Message, "MegaSync Vault", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show("Failed to initialize UI: " + ex.Message, "MegaSyncUnlocked", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    public async void ShowWebView2MissingDialog()
+    {
+        Window? host = null;
+        try
+        {
+            Web.Visibility = Visibility.Collapsed;
+
+            // A ContentDialog needs a ContentPresenter host. Host it in its own small window so the
+            // dialog never has to share a visual tree with WebView2 (which cannot be overlaid).
+            var presenter = new System.Windows.Controls.ContentPresenter();
+            host = new Window
+            {
+                Title = "WebView2 Runtime required",
+                Width = 520,
+                Height = 260,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStyle = WindowStyle.SingleBorderWindow,
+                ShowInTaskbar = true,
+                Background = new System.Windows.Media.SolidColorBrush(
+                    (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#101318")),
+                Content = presenter,
+                Owner = IsVisible ? this : null
+            };
+            host.Show();
+
+            var dialog = new Wpf.Ui.Controls.ContentDialog(presenter)
+            {
+                Title = "WebView2 Runtime required",
+                Content = "MegaSyncUnlocked needs the Microsoft Edge WebView2 Runtime to render its interface.\n\nInstall it, then start MegaSyncUnlocked again.",
+                PrimaryButtonText = "Download WebView2",
+                CloseButtonText = "Exit",
+                DialogWidth = 460
+            };
+
+            var result = await dialog.ShowAsync(System.Threading.CancellationToken.None);
+            if (result == Wpf.Ui.Controls.ContentDialogResult.Primary)
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                        "https://developer.microsoft.com/microsoft-edge/webview2/") { UseShellExecute = true });
+                }
+                catch (Exception ex) { Logger.Warn("Failed to open WebView2 download page: " + ex.Message); }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("WebView2 install prompt failed", ex);
+            MessageBox.Show(
+                "MegaSyncUnlocked needs the Microsoft Edge WebView2 Runtime to display its interface.",
+                "WebView2 Runtime required", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            try { host?.Close(); } catch { }
+            Application.Current.Shutdown();
         }
     }
 
@@ -109,6 +205,15 @@ public partial class MainWindow : Window
             case "app.scanNow":
                 await _engine.ScanNowAsync();
                 return _engine.GetStatus();
+            case "app.scanFolder":
+                await _engine.ScanFolderAsync((long)msg["folderId"]!);
+                return _engine.GetStatus();
+            case "app.setSettingsDirty":
+                Dispatcher.Invoke(() => _settingsDirty = (bool?)msg["dirty"] ?? false);
+                return null;
+            case "app.confirmClose":
+                Dispatcher.Invoke(() => { Hide(); });
+                return null;
             case "app.login":
                 return await DoLoginAsync(msg);
             case "app.loginSession":
@@ -118,6 +223,27 @@ public partial class MainWindow : Window
                 _db.ClearAuth();
                 _db.AddActivity("info", "Signed out of MEGA");
                 return _engine.GetStatus();
+            case "app.checkUpdate":
+                {
+                    try
+                    {
+                        var up = await UpdateService.CheckAsync();
+                        return new { available = up != null, version = up?.Version, installed = UpdateService.IsInstalled(), configured = UpdateService.IsConfigured, error = (string?)null };
+                    }
+                    catch (Exception ex)
+                    {
+                        return new { available = false, version = (string?)null, installed = UpdateService.IsInstalled(), configured = UpdateService.IsConfigured, error = ex.Message };
+                    }
+                }
+            case "app.applyUpdate":
+                { var up = UpdateService.Latest ?? await UpdateService.CheckAsync(); if (up != null) await UpdateService.ApplyAsync(up); return null; }
+            case "app.openUrl":
+                {
+                    var uri = new Uri((string)msg["url"]!);
+                    if (uri.Scheme != "https" || !(uri.Host == "mega.io" || uri.Host == "github.com")) throw new InvalidOperationException("Blocked URL.");
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.ToString()) { UseShellExecute = true });
+                    return null;
+                }
             case "app.bin":
                 return new { days = _settings.RecycleDays, files = _db.ListAllFiles().Where(f => f.State == FileState.DeletedLocal).Select(f => new { id = f.Id, path = f.RelPath, at = f.DeletedLocalUtc }).ToArray() };
             case "app.binDays":
@@ -134,6 +260,14 @@ public partial class MainWindow : Window
                 return ListFiles((long)msg["folderId"]!);
             case "app.listVersions":
                 return ListVersions((long)msg["fileId"]!);
+            case "app.folderVersions":
+                return ListFolderVersions((long)msg["folderId"]!, (string?)msg["prefix"]);
+            case "app.listEntries":
+                return ListEntries((long)msg["folderId"]!, (string?)msg["prefix"]);
+            case "app.searchEntries":
+                return SearchEntries((string?)msg["query"]);
+            case "app.restoreFileAt":
+                Need(); return await RestoreFileAtAsync(msg);
             case "app.restoreVersion":
                 Need(); return await RestoreVersionAsync(msg);
             case "app.rewindToDate":
@@ -148,6 +282,9 @@ public partial class MainWindow : Window
                 return null;
             case "app.getLogPath":
                 return AppConfig.LogPath;
+            case "app.log":
+                Logger.Debug("UI: " + ((string?)msg["message"] ?? ""));
+                return null;
             default:
                 throw new InvalidOperationException($"Unknown command: {type}");
         }
@@ -171,7 +308,7 @@ public partial class MainWindow : Window
         var email = ((string?)msg["email"] ?? "").Trim();
         var password = (string?)msg["password"] ?? "";
         if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(password)) throw new InvalidOperationException("Email and password are required.");
-        Logger.Info($"MEGA login attempt for {email}");
+        Logger.Info("MEGA login attempt");
         _db.AddActivity("info", "Signing in to MEGA...");
         await Task.Run(() =>
         {
@@ -179,7 +316,7 @@ public partial class MainWindow : Window
             _db.SaveAuth(email, password, session);
         });
         try { _mega.RefreshQuota(); } catch { }
-        _db.AddActivity("info", "Signed in to MEGA", email);
+        _db.AddActivity("info", "Signed in to MEGA");
         Logger.Info("MEGA login OK");
         return _engine.GetStatus();
     }
@@ -192,7 +329,7 @@ public partial class MainWindow : Window
         Logger.Info("MEGA session login attempt");
         await Task.Run(() => _mega.LoginWithSession(session, string.IsNullOrWhiteSpace(email) ? null : email));
         _db.SaveAuth(string.IsNullOrWhiteSpace(email) ? null : email, null, session);
-        _db.AddActivity("info", "Signed in to MEGA (session)", email);
+        _db.AddActivity("info", "Signed in to MEGA (session)");
         return _engine.GetStatus();
     }
 
@@ -208,8 +345,208 @@ public partial class MainWindow : Window
     private object ListVersions(long fileId)
     {
         return _db.ListVersions(fileId, 500).Select(v => new VersionDto {
-            Id=v.Id, CreatedUtc=v.CreatedUtc.ToString("o"), Hash=v.Hash, Size=v.Size, Reason=v.Reason, IsDailyCheckpoint=v.IsDailyCheckpoint, RemotePath=v.RemotePath
+            Id=v.Id, FileId=v.FileId, CreatedUtc=v.CreatedUtc.ToString("o"), Hash=v.Hash, Size=v.Size, Reason=v.Reason, IsDailyCheckpoint=v.IsDailyCheckpoint, RemotePath=v.RemotePath
         }).ToList();
+    }
+
+    /// <summary>
+    /// Immediate child folders of a backed-up folder (or a nested prefix), derived from
+    /// indexed file paths. Keeps the Files page folder-centric without a separate tree table.
+    /// </summary>
+    private object ListEntries(long folderId, string? prefix)
+    {
+        var scope = VersionService.NormalizePrefix(prefix);
+        var files = _db.ListFiles(folderId, 100000);
+        var dirs = new Dictionary<string, (int Count, long Size, DateTime? Latest)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in files)
+        {
+            if (f.State == FileState.DeletedLocal) continue;
+            var rel = f.RelPath.Replace('\\', '/');
+            if (scope.Length > 0)
+            {
+                if (!rel.StartsWith(scope + "/", StringComparison.OrdinalIgnoreCase)) continue;
+                rel = rel[(scope.Length + 1)..];
+            }
+            var slash = rel.IndexOf('/');
+            if (slash <= 0) continue;
+            var name = rel[..slash];
+            dirs.TryGetValue(name, out var agg);
+            var latest = f.LastSnapshotUtc;
+            if (latest != null && (agg.Latest == null || latest > agg.Latest)) agg.Latest = latest;
+            dirs[name] = (agg.Count + 1, agg.Size + f.Size, agg.Latest);
+        }
+        return dirs
+            .OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(k => new
+            {
+                name = k.Key,
+                prefix = (scope.Length > 0 ? scope + "/" : "") + k.Key,
+                fileCount = k.Value.Count,
+                size = k.Value.Size,
+                lastSnapshotUtc = k.Value.Latest?.ToString("o")
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// Global search across every backed-up folder: matching folders (aggregated from the file
+    /// index) and matching files. Results are capped so the UI stays responsive.
+    /// </summary>
+    private object SearchEntries(string? query)
+    {
+        var q = (query ?? "").Trim().Replace('\\', '/');
+        if (q.Length < 1) return new { folders = Array.Empty<object>(), files = Array.Empty<object>(), truncated = false };
+
+        const int maxFolders = 160, maxFiles = 140;
+        var allFolders = _db.GetFolders();
+        var folderMap = new Dictionary<(long FolderId, string Prefix), (int Count, long Size)>();
+        var fileHits = new List<(long FolderId, FileRecord File)>();
+        var fileOverflow = false;
+
+        foreach (var folder in allFolders)
+        {
+            var root = folder.LocalPath.Replace('\\', '/').TrimEnd('/');
+            var folderFiles = _db.ListFiles(folder.Id, 100000)
+                .Where(f => f.State != FileState.DeletedLocal)
+                .ToList();
+
+            // The backed-up root itself is a searchable folder, so an empty root (no files
+            // indexed yet) still turns up by its own path or drive name.
+            if (root.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                folderMap[(folder.Id, "")] = (folderFiles.Count, folderFiles.Sum(f => f.Size));
+
+            foreach (var file in folderFiles)
+            {
+                var rel = file.RelPath.Replace('\\', '/');
+                var full = root.Length == 0 ? rel : $"{root}/{rel}";
+                if (rel.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0
+                    && full.IndexOf(q, StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                if (fileHits.Count < maxFiles) fileHits.Add((folder.Id, file));
+                else fileOverflow = true;
+
+                // Every ancestor directory is a folder hit. Matching only the file name (or a
+                // full path) avoids treating "name.ext" as a folder when it is really a file.
+                var slash = rel.LastIndexOf('/');
+                var dir = slash > 0 ? rel[..slash] : "";
+                if (dir.Length > 0)
+                {
+                    var segs = dir.Split('/');
+                    var acc = "";
+                    for (var i = 0; i < segs.Length; i++)
+                    {
+                        acc = acc.Length == 0 ? segs[i] : acc + "/" + segs[i];
+                        var hit = segs[i].Contains(q, StringComparison.OrdinalIgnoreCase)
+                               || (root.Length > 0 && ($"{root}/{acc}").Contains(q, StringComparison.OrdinalIgnoreCase));
+                        if (!hit) continue;
+                        var key = (folder.Id, acc);
+                        folderMap.TryGetValue(key, out var agg);
+                        folderMap[key] = (agg.Count + 1, agg.Size + file.Size);
+                    }
+                }
+            }
+        }
+
+        var folders = folderMap
+            .Select(kv =>
+            {
+                var folder = allFolders.FirstOrDefault(f => f.Id == kv.Key.FolderId);
+                var root = folder == null ? "" : folder.LocalPath.Replace('\\', '/').TrimEnd('/');
+                return new
+                {
+                    kind = "folder",
+                    folderId = kv.Key.FolderId,
+                    prefix = kv.Key.Prefix,
+                    name = kv.Key.Prefix.Length == 0
+                        ? (folder?.LocalPath.TrimEnd('\\', '/') ?? root)
+                        : kv.Key.Prefix.Split('/').Last(),
+                    relPath = kv.Key.Prefix.Length == 0
+                        ? (folder?.LocalPath.TrimEnd('\\', '/') ?? root)
+                        : $"{root.Replace('/', '\\')}\\{kv.Key.Prefix.Replace('/', '\\')}",
+                    folderPath = folder?.LocalPath ?? "",
+                    fileCount = kv.Value.Count,
+                    size = kv.Value.Size
+                };
+            })
+            .OrderBy(x => x.relPath, StringComparer.OrdinalIgnoreCase)
+            .Take(maxFolders)
+            .ToList();
+
+        var files = fileHits
+            .OrderBy(x => x.File.RelPath, StringComparer.OrdinalIgnoreCase)
+            .Take(maxFiles)
+            .Select(x =>
+            {
+                var folder = allFolders.FirstOrDefault(f => f.Id == x.FolderId);
+                var rel = x.File.RelPath.Replace('\\', '/');
+                var slash = rel.LastIndexOf('/');
+                return new
+                {
+                    kind = "file",
+                    folderId = x.FolderId,
+                    fileId = x.File.Id,
+                    prefix = slash > 0 ? rel[..slash] : "",
+                    name = slash >= 0 ? rel[(slash + 1)..] : rel,
+                    relPath = folder == null ? rel : $"{folder.LocalPath.TrimEnd('\\', '/')}\\{rel.Replace('/', '\\')}",
+                    folderPath = folder?.LocalPath ?? "",
+                    size = x.File.Size,
+                    versionCount = _db.CountVersions(x.File.Id),
+                    lastSnapshotUtc = x.File.LastSnapshotUtc?.ToString("o")
+                };
+            })
+            .ToList();
+
+        var truncated = fileOverflow || folderMap.Count > folders.Count;
+        return new { folders, files, truncated };
+    }
+
+    private async Task<object> RestoreFileAtAsync(JObject msg)
+    {
+        var fileId = (long)msg["fileId"]!;
+        var file = _db.GetFileById(fileId) ?? throw new InvalidOperationException("File not found.");
+        var dateStr = (string?)msg["targetUtc"];
+        if (!DateTime.TryParse(dateStr, null, System.Globalization.DateTimeStyles.RoundtripKind, out var target))
+            if (!DateTime.TryParse(dateStr, out target)) throw new InvalidOperationException("Invalid date/time.");
+        target = DateTime.SpecifyKind(target, DateTimeKind.Utc);
+
+        var version = _db.GetLatestVersionOnOrBefore(fileId, target)
+            ?? throw new InvalidOperationException("No version exists on or before that date.");
+
+        string? picked = null;
+        Dispatcher.Invoke(() =>
+        {
+            var dlg = new Microsoft.Win32.SaveFileDialog
+            {
+                FileName = Path.GetFileName(file.RelPath),
+                Title = $"Restore {Path.GetFileName(file.RelPath)} as..."
+            };
+            if (dlg.ShowDialog(this) == true) picked = dlg.FileName;
+        });
+        if (string.IsNullOrWhiteSpace(picked)) return new { cancelled = true };
+
+        var svc = new VersionService(_db, _mega, _settings);
+        await Task.Run(() => svc.RestoreVersion(version.Id, picked!));
+        return new { ok = true, path = picked, versionId = version.Id };
+    }
+
+    private object ListFolderVersions(long folderId, string? prefix)
+    {        var scope = VersionService.NormalizePrefix(prefix);
+        var files = _db.ListFiles(folderId, 100000);
+        var result = new List<VersionDto>();
+        foreach (var file in files)
+        {
+            var rel = file.RelPath.Replace('\\', '/');
+            if (scope.Length > 0
+                && !rel.Equals(scope, StringComparison.OrdinalIgnoreCase)
+                && !rel.StartsWith(scope + "/", StringComparison.OrdinalIgnoreCase))
+                continue;
+            foreach (var v in _db.ListVersions(file.Id, 500))
+                result.Add(new VersionDto {
+                    Id=v.Id, FileId=file.Id, RelPath=file.RelPath, CreatedUtc=v.CreatedUtc.ToString("o"),
+                    Hash=v.Hash, Size=v.Size, Reason=v.Reason, IsDailyCheckpoint=v.IsDailyCheckpoint, RemotePath=v.RemotePath
+                });
+        }
+        return result.OrderByDescending(v => v.CreatedUtc).Take(2000).ToList();
     }
 
     private async Task<object> RestoreVersionAsync(JObject msg)
@@ -257,8 +594,9 @@ public partial class MainWindow : Window
 
         var folder = _db.GetFolders().Find(f => f.Id == folderId) ?? throw new InvalidOperationException("Folder not found.");
         var svc = new VersionService(_db, _mega, _settings);
+        var prefix = VersionService.NormalizePrefix((string?)msg["prefix"]);
         int count = 0;
-        await Task.Run(() => count = svc.RewindFolderToDate(folder, target, restoreRoot!));
+        await Task.Run(() => count = svc.RewindFolderToDate(folder, target, restoreRoot!, prefix));
         return new { ok = true, restored = count, restoreRoot };
     }
 
@@ -274,7 +612,7 @@ public partial class MainWindow : Window
         _settings.RecentVersionsPerDay = Math.Clamp(s.RecentVersionsPerDay, 1, 500);
         _settings.DailyRetentionDays = Math.Clamp(s.DailyRetentionDays, 1, 3650);
         _settings.MaxConcurrentUploads = Math.Clamp(s.MaxConcurrentUploads, 1, 8);
-        _settings.RemoteRoot = string.IsNullOrWhiteSpace(s.RemoteRoot) ? "/Apps/MegaSyncVault" : s.RemoteRoot.Trim();
+        _settings.RemoteRoot = string.IsNullOrWhiteSpace(s.RemoteRoot) ? "/Apps/MegaSyncUnlocked" : s.RemoteRoot.Trim();
         _settings.ExcludeFolders = s.ExcludeFolders;
         _settings.ExcludePatterns = s.ExcludePatterns;
         _settings.BackupExeDll = s.BackupExeDll;
@@ -306,6 +644,17 @@ public partial class MainWindow : Window
     {
         if (_allowClose) return;
         e.Cancel = true;
+        if (_settingsDirty && _ready && Web.CoreWebView2 != null)
+        {
+            // Keep the window visible so the in-app Save / Discard dialog can be answered.
+            try
+            {
+                _ = Web.CoreWebView2.ExecuteScriptAsync("window.__confirmUnsavedClose && window.__confirmUnsavedClose();");
+                Logger.Debug("MainWindow close held for unsaved settings");
+            }
+            catch (Exception ex) { Logger.Debug("Close prompt failed: " + ex.Message); }
+            return;
+        }
         Hide();
         Logger.Debug("MainWindow hidden to tray");
     }
@@ -316,6 +665,7 @@ public partial class MainWindow : Window
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
         Topmost = true; Topmost = false; Focus();
+        QueueWebRepaint();
         PostWindowState();
     }
 
@@ -335,12 +685,44 @@ public partial class MainWindow : Window
         base.OnSourceInitialized(e);
         var handle = new WindowInteropHelper(this).Handle;
         HwndSource.FromHwnd(handle)?.AddHook(WndProc);
-        var dark = 1;
-        DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int));
+        ApplyDwmFrame(handle);
+    }
+
+    private static void ApplyDwmFrame(IntPtr handle)
+    {
+        try
+        {
+            // Dark title bar (20) + rounded corners (33). The border colour (34) is a DWM
+            // attribute, so Windows draws the accent outline itself instead of a WPF border.
+            var dark = 1;
+            DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int));
+            var round = 2;
+            DwmSetWindowAttribute(handle, 33, ref round, sizeof(int));
+            var border = AccentColorRef();
+            DwmSetWindowAttribute(handle, 34, ref border, sizeof(int));
+        }
+        catch (Exception ex) { Logger.Debug("DWM frame setup failed: " + ex.Message); }
+    }
+
+    private static int AccentColorRef()
+    {
+        try
+        {
+            if (DwmGetColorizationColor(out var argb, out _) == 0 && (argb & 0x00FFFFFF) != 0)
+                return (int)(((argb & 0x000000FF) << 16) | (argb & 0x0000FF00) | ((argb >> 16) & 0x000000FF));
+        }
+        catch { }
+        // COLORREF for the app's red accent (#f2474d).
+        return unchecked((int)0x004D47F2);
     }
 
     private static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == WM_DWMCOLORIZATIONCOLORCHANGED)
+        {
+            ApplyDwmFrame(hwnd);
+            return IntPtr.Zero;
+        }
         if (msg == WM_GETMINMAXINFO)
         {
             var mmi = Marshal.PtrToStructure<MINMAXINFO>(lParam);
@@ -368,12 +750,14 @@ public partial class MainWindow : Window
     private const int WM_NCLBUTTONDOWN = 0xA1;
     private const int HTCAPTION = 0x2;
     private const int WM_GETMINMAXINFO = 0x24;
+    private const int WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetColorizationColor(out uint colorization, out bool opaque);
 
     [StructLayout(LayoutKind.Sequential)] private struct POINT { public int x; public int y; }
     [StructLayout(LayoutKind.Sequential)] private struct MINMAXINFO { public POINT ptReserved; public POINT ptMaxSize; public POINT ptMaxPosition; public POINT ptMinTrackSize; public POINT ptMaxTrackSize; }

@@ -6,7 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace MegaSyncVault.Core;
+namespace MegaSyncUnlocked.Core;
 
 public sealed class SyncEngine : IDisposable
 {
@@ -40,6 +40,16 @@ public sealed class SyncEngine : IDisposable
         lock (_statusLock)
         {
             var folders = _db.GetFolders();
+            foreach (var folder in folders)
+            {
+                try
+                {
+                    var counts = _db.FolderCounts(folder.Id);
+                    folder.FileCount = counts.files;
+                    folder.VersionCount = counts.versions;
+                }
+                catch { }
+            }
             int pending = 0;
             try { pending = _db.ListAllFiles().Count(f => f.PendingSnapshot || f.State == FileState.Pending || f.State == FileState.Error); } catch { }
             return new StatusDto
@@ -78,10 +88,18 @@ public sealed class SyncEngine : IDisposable
     public void AddFolder(string localPath)
     {
         var full = Path.GetFullPath(localPath);
+        var root = Path.GetPathRoot(full);
+        if (root != null && string.Equals(root.TrimEnd('\\'), full.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) && Quota.Total > 0)
+        {
+            var d = new DriveInfo(root);
+            long used = d.TotalSize - d.TotalFreeSpace, free = Quota.Total - Quota.Used;
+            if (used > free)
+                throw new InvalidOperationException($"Your MEGA account does not have enough space for this disk ({used / 1073741824.0:0.#} GB used, {Math.Max(0, free) / 1073741824.0:0.#} GB free). Upgrade your plan, back up only specific folders, or delete some data from the disk.");
+        }
         var folder = _db.AddFolder(full, _settings.RemoteRoot);
         AttachWatcher(folder);
         _db.AddActivity("info", "Added folder", full);
-        Logger.Info($"Added watched folder '{full}'");
+        Logger.Info($"Added backed up folder '{full}'");
         StatusChanged?.Invoke();
         _ = Task.Run(() => InitialScan(folder));
     }
@@ -92,6 +110,7 @@ public sealed class SyncEngine : IDisposable
         _db.RemoveFolder(id);
         if (f != null)
         {
+            _db.AddActivity("info", "Removed folder from backup", f.LocalPath);
             foreach (var w in _watchers.ToList().Where(w => string.Equals(w.Path.TrimEnd('\\'), f.LocalPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
             {
                 try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
@@ -122,6 +141,34 @@ public sealed class SyncEngine : IDisposable
             Logger.Error("Manual scan failed", ex);
             lock (_statusLock) _lastError = ex.Message;
             _db.AddActivity("error", "Manual scan failed: " + ex.Message);
+        }
+        finally
+        {
+            lock (_statusLock) { _syncing = false; }
+            StatusChanged?.Invoke();
+        }
+    }
+
+    public async Task ScanFolderAsync(long folderId)
+    {
+        var folder = _db.GetFolders().FirstOrDefault(f => f.Id == folderId)
+            ?? throw new InvalidOperationException("Folder not found.");
+        Logger.Info($"Folder scan requested '{folder.LocalPath}'");
+        _db.AddActivity("info", "Folder scan started", folder.LocalPath);
+        lock (_statusLock) { _syncing = true; _lastError = null; }
+        StatusChanged?.Invoke();
+        try
+        {
+            await Task.Run(() => InitialScan(folder));
+            await ProcessPendingDueAsync(force: true);
+            lock (_statusLock) { _lastSyncUtc = DateTime.UtcNow; _lastError = null; }
+            _db.AddActivity("info", "Folder scan completed", folder.LocalPath);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error("Folder scan failed", ex);
+            lock (_statusLock) _lastError = ex.Message;
+            _db.AddActivity("error", "Folder scan failed: " + ex.Message, folder.LocalPath);
         }
         finally
         {

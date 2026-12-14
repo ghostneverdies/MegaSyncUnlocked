@@ -1,10 +1,10 @@
 ﻿using System;
 using System.Threading.Tasks;
 using System.Windows;
-using MegaSyncVault.Core;
+using MegaSyncUnlocked.Core;
 using Newtonsoft.Json.Linq;
 
-namespace MegaSyncVault.Frontend;
+namespace MegaSyncUnlocked.Frontend;
 
 public partial class TrayPopupWindow : Window
 {
@@ -15,6 +15,7 @@ public partial class TrayPopupWindow : Window
     private readonly Action _openMain;
     private BridgeService? _bridge;
     private bool _ready;
+    private readonly TaskCompletionSource<bool> _initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public TrayPopupWindow(StateStore db, MegaStore mega, SyncEngine engine, AppSettings settings, Action openMain)
     {
@@ -33,13 +34,48 @@ public partial class TrayPopupWindow : Window
         {
             _bridge = new BridgeService(Web, HandleBridgeAsync);
             await _bridge.InitializeAsync("popup.html");
-            _engine.StatusChanged += () => _bridge?.SendEvent("status", _engine.GetStatus());
-            _bridge.SendEvent("status", _engine.GetStatus());
+            _engine.StatusChanged += () => _bridge?.SendEvent("status", PopupStatus());
+            _bridge.SendEvent("status", PopupStatus());
             Logger.Info("TrayPopup WebView initialized");
         }
         catch (Exception ex)
         {
             Logger.Error("TrayPopup init failed", ex);
+        }
+        finally
+        {
+            _initialized.TrySetResult(true);
+        }
+    }
+
+    /// <summary>
+    /// Initializes the popup's WebView2 while it is parked off-screen. The window is hidden again
+    /// as soon as the page is live, so the first real tray click paints immediately.
+    /// </summary>
+    public async Task WarmUpAsync()
+    {
+        if (_ready) { await _initialized.Task; return; }
+        var oldLeft = Left;
+        var oldTop = Top;
+        var oldActivated = ShowActivated;
+        try
+        {
+            ShowActivated = false;
+            Left = SystemParameters.VirtualScreenLeft - Width - 200;
+            Top = SystemParameters.VirtualScreenTop - Height - 200;
+            Show();
+            await Task.WhenAny(_initialized.Task, Task.Delay(15000));
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug("TrayPopup warm-up failed: " + ex.Message);
+        }
+        finally
+        {
+            try { Hide(); } catch { }
+            Left = oldLeft;
+            Top = oldTop;
+            ShowActivated = oldActivated;
         }
     }
 
@@ -55,7 +91,15 @@ public partial class TrayPopupWindow : Window
         PositionNearTray();
         Show();
         Activate();
-        _bridge?.SendEvent("status", _engine.GetStatus());
+        _bridge?.SendEvent("status", PopupStatus());
+    }
+
+    // The tray surface never receives the account address; it is only shown in the main window.
+    private StatusDto PopupStatus()
+    {
+        var status = _engine.GetStatus();
+        status.AccountEmail = null;
+        return status;
     }
 
     private void Window_Deactivated(object? sender, EventArgs e)
@@ -68,9 +112,9 @@ public partial class TrayPopupWindow : Window
         var type = (string?)msg["type"] ?? "";
         switch (type)
         {
-            case "app.getStatus": return _engine.GetStatus();
-            case "app.pause": _engine.Pause(true); return _engine.GetStatus();
-            case "app.resume": _engine.Pause(false); return _engine.GetStatus();
+            case "app.getStatus": return PopupStatus();
+            case "app.pause": _engine.Pause(true); return PopupStatus();
+            case "app.resume": _engine.Pause(false); return PopupStatus();
             case "app.openMain":
                 Dispatcher.Invoke(() => { Hide(); _openMain(); });
                 return null;
@@ -80,6 +124,9 @@ public partial class TrayPopupWindow : Window
             case "app.openPath":
                 var p = (string?)msg["path"];
                 if (!string.IsNullOrWhiteSpace(p)) try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = p, UseShellExecute = true }); } catch { }
+                return null;
+            case "app.log":
+                Logger.Debug("Popup UI: " + ((string?)msg["message"] ?? ""));
                 return null;
             default:
                 throw new InvalidOperationException($"Unknown command: {type}");

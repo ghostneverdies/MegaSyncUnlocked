@@ -1,37 +1,607 @@
-<!doctype html><meta charset="utf-8"><style>
-*{box-sizing:border-box;margin:0}body{height:100vh;display:flex;flex-direction:column;background:#161616;color:#eee;font:13px "Segoe UI",sans-serif;overflow:hidden}
-header,nav,#stats,footer{display:flex;align-items:center;gap:12px;padding:12px 16px;background:#222}
-button{font:inherit;color:inherit;background:#333;border:0;border-radius:6px;padding:6px 12px}button:hover{filter:brightness(1.3)}
-#av{width:32px;height:32px;border-radius:50%;background:#f2474d;display:grid;place-items:center}
-nav{padding-block:0}nav button{background:none;border-radius:0;padding:10px 2px;border-bottom:2px solid transparent}nav .on{color:#ff6b70;border-color:#f2474d}
-#stats{background:#161616;justify-content:space-between}.s{display:flex;gap:10px;align-items:center;flex:1}
-.ico{font-style:normal;display:inline-flex;font-size:16px}.ring .ico{font-size:20px}.ring{width:46px;height:46px;border-radius:50%;display:grid;place-items:center;background:radial-gradient(#161616 60%,#0000 62%),conic-gradient(#f2474d var(--p,0%),#444 0)}
-main{flex:1;overflow:auto}.row{display:flex;gap:14px;padding:11px 24px;align-items:center;animation:in .2s}@keyframes in{from{opacity:0;transform:translateY(5px)}}
-.row div{flex:1;min-width:0}.row p{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}small{color:#999}.ok{color:#2ecc71}.bad{color:#ff6b70}
-#menu{position:absolute;right:12px;top:50px;background:#333;border-radius:8px;display:grid;z-index:2}[hidden]{display:none!important}footer span{flex:1}
-#list .empty{text-align:center;color:#999;padding:48px 0;font-size:15px}</style>
-<header><span id="av">?</span><button id="add"><i class="ico">＋</i> Add sync</button><span style="flex:1"></span><button id="burger"><i class="ico">☰</i></button></header>
-<div id="menu" hidden><button id="open">Open app</button><button id="pause">Pause</button><button id="quit">Quit</button></div>
-<nav><button class="on">Transfers</button><button>Notifications</button></nav>
-<div id="stats"><div class="s"><span class="ring" id="ring">–</span><p>Storage<br><small id="store">Checking…</small></p></div><div class="s"><span class="ring"><i class="ico">⇅</i></span><p>Transfer<br><small id="sent">0 B</small></p></div></div>
-<main id="list"></main><footer><span id="state"></span><button id="open2"><i class="ico">⇅</i></button></footer>
-<script src="icons.js"></script>
-<script>
-const h=window.chrome.webview,$=i=>document.getElementById(i);let s={},tab=0;
-const send=type=>h.postMessage({id:type+Math.random(),type});
-const size=n=>{let i=0;for(;n>=1024&&i<4;i++)n/=1024;return +n.toFixed(2)+' '+['B','KB','MB','GB','TB'][i]};
-const ago=t=>{const m=(Date.now()-new Date(t))/6e4|0;return m<1?'just now':m<60?m+' min ago':m<1440?(m/60|0)+' h ago':(m/1440|0)+' d ago'};
-const el=(t,text,c)=>Object.assign(document.createElement(t),{textContent:text,className:c||''});
-function draw(){const c=s.settings||{};$('av').textContent=(s.accountEmail||'?')[0].toUpperCase();
-if(c.storageTotal&&s.signedIn){const p=Math.round(c.storageUsed*100/c.storageTotal);$('ring').textContent=p+'%';$('ring').style.setProperty('--p',p+'%');$('store').textContent=size(c.storageUsed)+' / '+size(c.storageTotal)}
-$('sent').textContent=size(c.transferred||0);$('pause').textContent=c.paused?'Resume':'Pause';$('add').hidden=$('pause').hidden=!s.signedIn;$('open').textContent=s.signedIn?'Open app':'Sign in';if(!s.signedIn)$('store').textContent='Sign in to see storage';$('state').textContent=s.signedIn?(c.storageTotal&&c.storageUsed>=c.storageTotal?'⚠ MEGA storage is full':s.statusText):'Not signed in';
-const items=(s.recent||[]).filter(x=>tab?x.level!=='info':x.path);
-$('list').replaceChildren(...items.map(x=>{const r=el('section','','row'),d=el('div','');d.append(el('p',x.path?x.path.split(/[\\/]/).pop():x.message),el('small',x.message+' · '+ago(x.timeUtc),x.level==='info'?'ok':'bad'));r.append((()=>{const i=el('i','🗎','ico');return i})(),d,el(x.level==='info'?'i':'span',x.level==='info'?'✓':'!',x.level==='info'?'ok ico':'bad'));return r}));
-if(!items.length)$('list').append(el('p',tab?'No notifications':'No transfers','empty'))}
-h.addEventListener('message',e=>{const m=e.data,d=m.type==='status'?m.data:m.result;if(d&&d.statusText){const k=JSON.stringify(d)+(Date.now()/6e4|0);if(k!==draw.k){draw.k=k;s=d;draw()}}});
-document.querySelectorAll('nav button').forEach((b,i,a)=>b.onclick=()=>{tab=i;a.forEach(x=>x.classList.toggle('on',x===b));draw()});
-$('burger').onclick=()=>$('menu').hidden=!$('menu').hidden;
-$('open').onclick=$('open2').onclick=()=>send('app.openMain');$('add').onclick=()=>send('app.openMain');
-$('pause').onclick=()=>send(s.settings?.paused?'app.resume':'app.pause');$('quit').onclick=()=>send('app.quit');
-send('app.getStatus');setInterval(()=>send('app.getStatus'),5000);
-</script>
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark">
+  <style>
+    :root {
+      --bg: #0f1115;
+      --elev: #171a20;
+      --line: rgba(255, 255, 255, .08);
+      --line-strong: rgba(255, 255, 255, .14);
+      --text: #eceff3;
+      --muted: #98a2ad;
+      --muted-2: #6f7883;
+      --accent: #f2474d;
+      --ease: cubic-bezier(.2, .8, .2, 1);
+    }
+
+    @property --p {
+      syntax: "<percentage>";
+      inherits: false;
+      initial-value: 0%;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      height: 100%;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      background: none;
+      border: 0;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    ::-webkit-scrollbar {
+      width: 8px;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, .12);
+      border-radius: 999px;
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+
+    .wrap {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .avatar {
+      width: 34px;
+      height: 34px;
+      flex: 0 0 34px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, #ff5a60, #cb2b31);
+      color: #fff;
+      font-weight: 650;
+    }
+
+    .who {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .who b {
+      display: block;
+      font-size: 12.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .who small {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .iconbtn {
+      width: 30px;
+      height: 30px;
+      flex: 0 0 30px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #c9ced6;
+      transition: background .15s;
+    }
+
+    .iconbtn:hover {
+      background: rgba(255, 255, 255, .08);
+    }
+
+    .iconbtn .glyph {
+      font-size: 16px;
+    }
+
+    #menu {
+      position: absolute;
+      right: 12px;
+      top: 56px;
+      z-index: 5;
+      width: 156px;
+      padding: 5px;
+      display: grid;
+      gap: 2px;
+      background: #1e232b;
+      border: 1px solid var(--line-strong);
+      border-radius: 10px;
+      box-shadow: 0 14px 30px rgba(0, 0, 0, .35);
+      animation: pop .15s var(--ease);
+    }
+
+    #menu button {
+      padding: 8px 10px;
+      border-radius: 7px;
+      text-align: left;
+      transition: background .12s;
+    }
+
+    #menu button:hover {
+      background: rgba(255, 255, 255, .08);
+    }
+
+    #menu .danger:hover {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: 118px 1fr;
+      gap: 10px;
+      padding: 14px;
+    }
+
+    .storage,
+    .metric {
+      background: var(--elev);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+    }
+
+    .storage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+      padding: 12px 8px;
+    }
+
+    .ring {
+      width: 72px;
+      height: 72px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: conic-gradient(var(--accent) var(--p, 0%), rgba(255, 255, 255, .09) 0);
+      transition: --p .6s var(--ease);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .04);
+    }
+
+    .ring-in {
+      width: 78%;
+      height: 78%;
+      border-radius: 50%;
+      background: var(--elev);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 1px;
+      line-height: 1.05;
+    }
+
+    .ring-in b {
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -.3px;
+    }
+
+    .ring-in small {
+      font-size: 8px;
+      color: var(--muted);
+      max-width: 92%;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .storage>small {
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .metric {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 12px 14px;
+    }
+
+    .metric span {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .metric b {
+      font-size: 20px;
+      font-weight: 620;
+      letter-spacing: -.2px;
+      margin-top: 2px;
+    }
+
+    .metric small {
+      font-size: 11px;
+      color: var(--muted-2);
+      margin-top: 1px;
+    }
+
+    nav {
+      display: flex;
+      gap: 4px;
+      padding: 0 14px 10px;
+    }
+
+    nav button {
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--muted);
+      transition: background .18s var(--ease), color .18s;
+    }
+
+    nav button:hover {
+      color: var(--text);
+    }
+
+    nav button.on {
+      background: rgba(242, 71, 77, .14);
+      color: #ff8a8e;
+    }
+
+    main {
+      flex: 1;
+      overflow: auto;
+      padding: 0 8px 8px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 8px;
+      border-radius: 9px;
+      animation: rise .28s var(--ease) both;
+      animation-delay: calc(var(--i, 0)*26ms);
+    }
+
+    .row:hover {
+      background: rgba(255, 255, 255, .04);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      flex: 0 0 7px;
+      border-radius: 50%;
+      background: var(--muted-2);
+    }
+
+    .dot.info {
+      background: #57d38c;
+    }
+
+    .dot.warn {
+      background: #f2c46d;
+    }
+
+    .dot.error {
+      background: #ff8a8a;
+    }
+
+    .text {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .text b {
+      display: block;
+      font-size: 12px;
+      font-weight: 550;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .text small {
+      display: block;
+      font-size: 10.5px;
+      color: var(--muted-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 1px;
+    }
+
+    .empty {
+      text-align: center;
+      color: var(--muted);
+      padding: 44px 12px;
+      font-size: 12.5px;
+    }
+
+    footer {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 14px;
+      border-top: 1px solid var(--line);
+      background: #12151a;
+    }
+
+    .state {
+      flex: 1;
+      min-width: 0;
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .primary {
+      height: 32px;
+      padding: 0 13px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      transition: background .15s, transform .12s var(--ease);
+    }
+
+    .primary .glyph {
+      font-size: 13px;
+    }
+
+    .primary:hover {
+      background: #ff5a60;
+      transform: translateY(-1px);
+    }
+
+    .primary:active {
+      transform: scale(.98);
+    }
+
+    @keyframes rise {
+      from {
+        opacity: 0;
+        transform: translateY(6px);
+      }
+
+      to {
+        opacity: 1;
+        transform: none;
+      }
+    }
+
+    @keyframes pop {
+      from {
+        opacity: 0;
+        transform: translateY(-4px) scale(.98);
+      }
+
+      to {
+        opacity: 1;
+        transform: none;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * {
+        animation-duration: .001ms !important;
+        transition-duration: .001ms !important;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <div class="wrap">
+    <header>
+      <span class="avatar" id="av">?</span>
+      <div class="who">
+        <b id="who">MegaSyncUnlocked</b>
+        <small id="sub">Checking status…</small>
+      </div>
+      <button class="iconbtn" id="burger" title="Menu" aria-label="Menu"><span class="glyph">☰</span></button>
+    </header>
+
+    <div id="menu" hidden>
+      <button id="open">Open app</button>
+      <button id="pause">Pause sync</button>
+      <button id="quit" class="danger">Quit</button>
+    </div>
+
+    <div class="stats">
+      <div class="storage">
+        <div class="ring" id="ring" style="--p:0%">
+          <div class="ring-in">
+            <b id="ringPct">—</b>
+            <small id="ringSize">Sign in</small>
+          </div>
+        </div>
+        <small>Storage</small>
+      </div>
+      <div class="metric">
+        <span>Transferred this session</span>
+        <b id="sent">0 B</b>
+        <small id="sentSub">Uploads to MEGA</small>
+      </div>
+    </div>
+
+    <nav>
+      <button class="on" data-tab="transfers">Transfers</button>
+      <button data-tab="notifications">Notifications</button>
+    </nav>
+
+    <main id="list"></main>
+
+    <footer>
+      <span class="state" id="state">Not signed in</span>
+      <button class="primary" id="openApp"><span class="glyph">&#xE838;</span> Open app</button>
+    </footer>
+  </div>
+
+  <script src="icons.js"></script>
+  <script>
+    (() => {
+      const h = window.chrome.webview;
+      const $ = id => document.getElementById(id);
+      let s = {}, tab = 'transfers', lastKey = '';
+
+      const diag = (m) => { try { h.postMessage({ type: 'app.log', message: String(m).slice(0, 600) }); } catch { } };
+      window.addEventListener('error', (e) => diag(`Popup error: ${e.message} (${e.filename}:${e.lineno}:${e.colno})`));
+      window.addEventListener('unhandledrejection', (e) => diag(`Popup unhandled: ${(e.reason && e.reason.message) || e.reason}`));
+
+      const send = type => h.postMessage({ id: type + Math.random(), type });
+      const size = n => {
+        n = Number(n || 0);
+        if (!isFinite(n) || n <= 0) return '0 B';
+        let i = 0;
+        for (; n >= 1024 && i < 4; i++) n /= 1024;
+        return (+n.toFixed(2)) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][i];
+      };
+      const pair = (used, total) => {
+        const gb = 2 ** 30;
+        if (total >= gb) return `${(used / gb).toFixed(used / gb >= 10 ? 0 : 1)}/${(total / gb).toFixed(0)} GB`;
+        return `${size(used)}/${size(total)}`;
+      };
+      const ago = iso => {
+        const m = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+        if (!isFinite(m) || m < 1) return 'just now';
+        if (m < 60) return m + ' min ago';
+        if (m < 1440) return Math.floor(m / 60) + ' h ago';
+        return Math.floor(m / 1440) + ' d ago';
+      };
+      const name = p => String(p || '').split(/[\\/]/).pop();
+      const emailLike = p => /^[^\s@\\/]+@[^\s@\\/]+\.[^\s@\\/]+$/.test(String(p || '').trim());
+      const el = (tag, cls, text) => {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text != null) node.textContent = text;
+        return node;
+      };
+
+      function draw() {
+        const c = s.settings || {};
+        const total = Number(c.storageTotal) || 0;
+        const used = Number(c.storageUsed) || 0;
+        const signed = !!s.signedIn;
+        const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(used * 100 / total))) : 0;
+
+        $('av').textContent = signed ? 'M' : '?';
+        $('who').textContent = signed ? 'MEGA account' : 'MegaSyncUnlocked';
+        $('sub').textContent = signed ? (s.statusText || 'Idle') : 'Not signed in';
+
+        $('ring').style.setProperty('--p', pct + '%');
+        $('ringPct').textContent = total > 0 ? pct + '%' : '—';
+        $('ringSize').textContent = total > 0 ? pair(used, total) : (signed ? 'Checking…' : 'Sign in');
+
+        $('sent').textContent = size(c.transferred || 0);
+        $('sentSub').textContent = signed ? 'Uploads to MEGA' : 'Sign in to sync';
+
+        $('pause').textContent = c.paused ? 'Resume sync' : 'Pause sync';
+        $('pause').hidden = !signed;
+
+        const full = total > 0 && used >= total;
+        $('state').textContent = !signed
+          ? 'Not signed in'
+          : (full ? 'Storage full · ' + (s.statusText || 'Idle') : (s.statusText || 'Idle'));
+
+        const list = $('list');
+        const items = (s.recent || []).filter(x => tab === 'notifications' ? x.level !== 'info' : !!x.path && !emailLike(x.path));
+        if (!items.length) {
+          list.replaceChildren(el('div', 'empty', tab === 'notifications' ? 'No notifications' : 'No transfers yet'));
+          return;
+        }
+        list.replaceChildren(...items.slice(0, 60).map((x, i) => {
+          const row = el('div', 'row');
+          row.style.setProperty('--i', Math.min(i, 10));
+          row.append(
+            el('span', 'dot ' + (x.level || 'info')),
+            (() => {
+              const box = el('div', 'text');
+              box.append(el('b', '', x.path ? name(x.path) : x.message));
+              box.append(el('small', '', (x.path ? x.message : ago(x.timeUtc)) + (x.path ? ' · ' + ago(x.timeUtc) : '')));
+              return box;
+            })()
+          );
+          return row;
+        }));
+      }
+
+      h.addEventListener('message', e => {
+        const m = e.data;
+        const d = m.type === 'status' ? m.data : m.result;
+        if (!d || d.signedIn === undefined) return;
+        const key = JSON.stringify(d);
+        if (key === lastKey) return;
+        lastKey = key;
+        s = d;
+        draw();
+      });
+
+      document.querySelectorAll('nav button').forEach(b => {
+        b.addEventListener('click', () => {
+          tab = b.dataset.tab;
+          document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
+          draw();
+        });
+      });
+
+      const menu = $('menu');
+      $('burger').addEventListener('click', e => { e.stopPropagation(); menu.hidden = !menu.hidden; });
+      document.addEventListener('click', () => { menu.hidden = true; });
+      menu.addEventListener('click', e => e.stopPropagation());
+
+      $('open').addEventListener('click', () => { menu.hidden = true; send('app.openMain'); });
+      $('openApp').addEventListener('click', () => send('app.openMain'));
+      $('pause').addEventListener('click', () => {
+        menu.hidden = true;
+        send(s.settings && s.settings.paused ? 'app.resume' : 'app.pause');
+      });
+      $('quit').addEventListener('click', () => send('app.quit'));
+
+      send('app.getStatus');
+      setInterval(() => send('app.getStatus'), 5000);
+    })();
+  </script>
+</body>
+
+</html>

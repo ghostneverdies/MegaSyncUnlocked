@@ -7,7 +7,7 @@ using Microsoft.Web.WebView2.Wpf;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
-namespace MegaSyncVault.Core;
+namespace MegaSyncUnlocked.Core;
 
 public sealed class BridgeService
 {
@@ -20,7 +20,7 @@ public sealed class BridgeService
 
     private static Task<CoreWebView2Environment>? _envTask;
     public static Task<CoreWebView2Environment> SharedEnv() =>
-        _envTask ??= CoreWebView2Environment.CreateAsync(null, Path.Combine(AppConfig.DataDir, "WebView2"));
+        _envTask ??= CoreWebView2Environment.CreateAsync(null, AppConfig.WebView2Dir);
     public static void Prewarm() { try { _ = SharedEnv(); } catch { } }
 
     public async Task InitializeAsync(string pageName)
@@ -37,9 +37,17 @@ public sealed class BridgeService
         Directory.CreateDirectory(uiDir);
         core.SetVirtualHostNameToFolderMapping("app.local", uiDir, CoreWebView2HostResourceAccessKind.Allow);
         core.WebMessageReceived += Core_WebMessageReceived;
-        // WebView2 can stay blank until the host is resized; nudge the layout once content is ready.
+        // WebView2 can stay black until its host window is re-composed; nudge the layout once content is ready.
         core.NavigationCompleted += (_, _) => _web.Dispatcher.BeginInvoke(new Action(() =>
         {
+            var w = _web.ActualWidth;
+            if (w > 100)
+            {
+                _web.Width = w - 1;
+                _web.UpdateLayout();
+                _web.Width = double.NaN;
+                _web.UpdateLayout();
+            }
             var m = _web.Margin;
             _web.Margin = new System.Windows.Thickness(0, 0, 1, 0);
             _web.UpdateLayout();

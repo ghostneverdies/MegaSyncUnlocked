@@ -1,9 +1,10 @@
 ﻿<Window
-    x:Class="MegaSyncVault.Frontend.MainWindow"
+    UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display" TextOptions.TextRenderingMode="ClearType" TextOptions.TextHintingMode="Fixed" FontFamily="Segoe UI Variable Text, Segoe UI"
+    x:Class="MegaSyncUnlocked.Frontend.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
-    Title="MegaSync Vault"
+    Title="MegaSyncUnlocked"
     Width="1180"
     Height="740"
     MinWidth="920"
