@@ -16,6 +16,7 @@ public sealed class WatchedFolder
     public string Mode { get; set; } = "backup";
     public int FileCount { get; set; }
     public int VersionCount { get; set; }
+    public long TotalSize { get; set; }
     public string? LastSnapshotUtc { get; set; }
 }
 
@@ -75,6 +76,11 @@ public sealed class AppSettings
     public string[] ExcludeFolders { get; set; } = DefaultExcludeFolders;
     public string[] ExcludePatterns { get; set; } = DefaultExcludePatterns;
     public int RecycleDays { get; set; } = 7;
+    public DateTime? LastUpdateCheckUtc { get; set; }
+    public string? UpdateVersion { get; set; }
+    public string? UpdateReleaseUrl { get; set; }
+    public string? UpdateInstallerUrl { get; set; }
+    public string? UpdatePortableUrl { get; set; }
     public long StorageUsed => Quota.Used;
     public long StorageTotal => Quota.Total;
     public long Transferred => Quota.Sent;

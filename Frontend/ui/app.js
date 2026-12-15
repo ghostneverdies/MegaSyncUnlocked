@@ -456,13 +456,13 @@
     return r * dir;
   }
 
-  function xHeadEl(list) {
+  function xHeadEl(list, sizeLabel) {
     const { key, dir } = state.files.sort;
     const h = document.createElement('div');
     h.className = 'xhead';
     const btn = (k, label) =>
       `<button type="button" data-k="${k}" class="${key === k ? 'on' : ''}">${label}<i>${key === k ? (dir > 0 ? '↑' : '↓') : CHEVRON}</i></button>`;
-    h.innerHTML = `<span class="xh-icon"><span class="glyph">${window.ic ? window.ic('file') : ''}</span></span>${btn('name', 'Name')}${btn('mod', 'Modified')}${btn('size', 'File size')}<span></span>`;
+    h.innerHTML = `<span class="xh-icon"><span class="glyph">${window.ic ? window.ic('file') : ''}</span></span>${btn('name', 'Name')}${btn('mod', 'Modified')}${btn('size', sizeLabel || 'Size')}<span></span>`;
     h.addEventListener('click', (e) => {
       const b = e.target.closest('button[data-k]');
       if (!b) return;
@@ -488,11 +488,15 @@
       </div>
       <div class="x-mod">${esc(fmtModified(it.modIso))}</div>
       <div class="x-size">${esc(it.sizeText || '')}</div>
-      ${it.onMenu
+      ${it.onMenu || (it.details && it.kind === 'folder')
         ? `<button class="icon-btn x-menu" data-act="menu" title="${esc(it.menuTitle || 'Actions')}" aria-label="${esc(it.menuTitle || 'Actions')}"><span class="glyph">${window.ic ? window.ic('more') : '⋯'}</span></button>`
         : '<span></span>'}`;
     const mb = row.querySelector('[data-act="menu"]');
-    if (mb) mb.addEventListener('click', (e) => { e.stopPropagation(); it.onMenu(e.currentTarget); });
+    if (mb) mb.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (it.details && it.kind === 'folder') openFolderMenu(e.currentTarget, it.details, !!it.details.root);
+      else it.onMenu(e.currentTarget);
+    });
     row.addEventListener('click', (e) => {
       if (e.target.closest('button')) return;
       row.parentElement && row.parentElement.querySelectorAll('.xrow.sel').forEach(x => x.classList.remove('sel'));
@@ -512,8 +516,11 @@
     state.files.xitems = items;
     list.classList.add('xtable');
     const sorted = items.slice().sort(xCompare);
+    const allFolders = items.length > 0 && items.every((i) => i.kind === 'folder');
+    const allFiles = items.length > 0 && items.every((i) => i.kind === 'file');
+    const sizeLabel = allFolders ? 'Folder size' : allFiles ? 'File size' : 'Size';
     const frag = document.createDocumentFragment();
-    frag.appendChild(xHeadEl(list));
+    frag.appendChild(xHeadEl(list, sizeLabel));
     sorted.forEach((it) => frag.appendChild(xRowEl(it)));
     if (extraFoot) frag.appendChild(extraFoot);
     list.replaceChildren(frag);
@@ -521,12 +528,14 @@
 
   function xFolderItem(o) {
     const n = Number(o.fileCount) || 0;
+    const bytes = Number(o.size) || 0;
     return {
       kind: 'folder', name: o.name, title: o.title, sub: o.sub,
       icon: folderIcon(n > 0 || o.full),
       modIso: o.modIso, modTs: o.modIso ? new Date(o.modIso).getTime() : 0,
-      sizeText: `${n} item${n === 1 ? '' : 's'}`, sizeNum: n,
-      tip: 'Double-click to open', onOpen: o.onOpen, onMenu: o.onMenu, menuTitle: 'Folder actions'
+      sizeText: fmtBytes(bytes), sizeNum: bytes,
+      tip: 'Double-click to open', onOpen: o.onOpen, onMenu: o.onMenu, menuTitle: 'Folder actions',
+      details: o.details
     };
   }
 
@@ -544,7 +553,7 @@
     if (state.files.folderId != null || state.search.active) return;
     const list = $('#backupList');
     if (!list) return;
-    const sig = JSON.stringify(folders.map(f => [f.id, f.localPath, f.fileCount, f.versionCount, f.enabled, f.remoteRoot, f.lastSnapshotUtc]));
+    const sig = JSON.stringify(folders.map(f => [f.id, f.localPath, f.fileCount, f.versionCount, f.totalSize, f.enabled, f.remoteRoot, f.lastSnapshotUtc]));
     if (state.files.sig === sig) return;
     state.files.sig = sig;
     if (!folders.length) {
@@ -557,14 +566,17 @@
     const versions = folders.reduce((n, f) => n + (Number(f.versionCount) || 0), 0);
     setText($('#backupSub'), `${folders.length} backed up item(s) · ${files} file(s) · ${versions} version(s) · double-click to open`);
 
-    renderX(list, folders.map((f) => xFolderItem({
-      name: f.localPath, title: f.localPath, fileCount: f.fileCount, modIso: f.lastSnapshotUtc,
-      onOpen: () => openFolder(f, '', [
-        { label: 'All backups', prefix: null },
-        { label: shortName(f.localPath), prefix: '' }
-      ]),
-      onMenu: (btn) => openFolderMenu(btn, { folder: f, prefix: '', label: shortName(f.localPath) }, true)
-    })));
+    renderX(list, folders.map((f) => {
+      const details = { folder: f, prefix: '', label: shortName(f.localPath), root: true };
+      return xFolderItem({
+        name: f.localPath, title: f.localPath, fileCount: f.fileCount, size: f.totalSize, modIso: f.lastSnapshotUtc,
+        details,
+        onOpen: () => openFolder(f, '', [
+          { label: 'All backups', prefix: null },
+          { label: shortName(f.localPath), prefix: '' }
+        ])
+      });
+    }));
   }
 
   async function openFolder(folder, prefix, crumbs, fromHistory) {
@@ -606,11 +618,14 @@
     }
     setText($('#backupSub'), `${rows.length} folder(s) · ${fileTotal} file(s) in ${filesPath(state.files.prefix)}`);
 
-    const folderItems = rows.map((r) => xFolderItem({
-      name: r.name, title: filesPath(r.prefix), fileCount: r.fileCount, modIso: r.lastSnapshotUtc,
-      onOpen: () => openFolder(state.files.folder, r.prefix, [...state.files.crumbs, { label: r.name, prefix: r.prefix }]),
-      onMenu: (btn) => openFolderMenu(btn, { folder: state.files.folder, prefix: r.prefix, label: r.name, path: filesPath(r.prefix) }, false)
-    }));
+    const folderItems = rows.map((r) => {
+      const details = { folder: state.files.folder, prefix: r.prefix, label: r.name, path: filesPath(r.prefix) };
+      return xFolderItem({
+        name: r.name, title: filesPath(r.prefix), fileCount: r.fileCount, size: r.size, modIso: r.lastSnapshotUtc,
+        details,
+        onOpen: () => openFolder(state.files.folder, r.prefix, [...state.files.crumbs, { label: r.name, prefix: r.prefix }])
+      });
+    });
     const fileItems = files.map((f) => xFileItem({
       name: f.name, title: f.relPath, size: f.size, modIso: f.lastSnapshotUtc,
       onOpen: () => openVersions({ folder: state.files.folder, prefix: f.prefix || '', fileId: f.fileId, label: f.name, path: f.relPath }, 'versions')
@@ -738,8 +753,11 @@
   function searchRow(item, kind, context) {
     // Kept for compatibility: builds a single Explorer-style row for a search hit.
     const name = item.name || pathName(item.relPath);
+    const owner = (state.status && state.status.folders || []).find(f => f.id === item.folderId);
+    const folderDetails = { folderId: item.folderId, prefix: item.prefix || '', label: name, path: item.relPath };
+    if (owner) folderDetails.folder = owner;
     const it = kind === 'folder'
-      ? xFolderItem({ name, title: item.relPath, sub: context, fileCount: item.fileCount, modIso: item.lastSnapshotUtc, onOpen: () => goFolderFromSearch(item) })
+      ? xFolderItem({ name, title: item.relPath, sub: context, fileCount: item.fileCount, size: item.size, modIso: item.lastSnapshotUtc, onOpen: () => goFolderFromSearch(item), details: folderDetails })
       : xFileItem({
         name, title: item.relPath, sub: context, size: item.size, modIso: item.lastSnapshotUtc,
         onOpen: () => {
@@ -806,10 +824,13 @@
       menu.appendChild(b);
     };
 
-    addItem('clock', 'Rewind&hellip;', '', () => openVersions(target, 'rewind'));
-    addItem('snap', 'Older versions', '', () => openVersions(target, 'versions'));
-    addItem('refresh', 'Update / rescan', '', () => rescanFolder(target.folder));
-    if (isRoot) addItem('trash', 'Remove from backup', 'danger', () => removeFolder(target.folder));
+    addItem('folder', 'Details', '', () => showFolderDetails(target));
+    if (target.folder) {
+      addItem('clock', 'Rewind&hellip;', '', () => openVersions(target, 'rewind'));
+      addItem('snap', 'Older versions', '', () => openVersions(target, 'versions'));
+      addItem('refresh', 'Update / rescan', '', () => rescanFolder(target.folder));
+      if (isRoot) addItem('trash', 'Remove from backup', 'danger', () => removeFolder(target.folder));
+    }
 
     document.body.appendChild(menu);
     const r = anchor.getBoundingClientRect();
@@ -820,6 +841,29 @@
     if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
     menu.style.top = top + 'px';
     state.rowMenu = menu;
+  }
+
+  async function showFolderDetails(target) {
+    const modal = $('#detailsModal');
+    if (!modal) return;
+    const scope = target.path || (target.folder && target.folder.localPath) || target.label || 'This folder';
+    setText($('#detailsSub'), scope);
+    setText($('#detailsFolders'), '…');
+    setText($('#detailsFiles'), '…');
+    setText($('#detailsSize'), '…');
+    modal.hidden = false;
+    try {
+      const d = await post('app.folderDetails', {
+        folderId: target.folder ? target.folder.id : target.folderId,
+        prefix: target.prefix || ''
+      });
+      setText($('#detailsFolders'), `${Number(d.folders) || 0}`);
+      setText($('#detailsFiles'), `${Number(d.files) || 0}`);
+      setText($('#detailsSize'), fmtBytes(d.totalSize));
+    } catch (e) {
+      modal.hidden = true;
+      toast(e.message, 'error');
+    }
   }
 
   function closeFolderMenu() {
@@ -859,6 +903,20 @@
     } catch (e) {
       toast(e.message, 'error');
     }
+  }
+
+  /* ----------------------------------------------------------- folder details */
+
+  function setupDetailsModal() {
+    const modal = $('#detailsModal');
+    if (!modal) return;
+    const close = () => { modal.hidden = true; };
+    on('#detailsClose', 'click', close);
+    on('#detailsDone', 'click', close);
+    modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !modal.hidden) close();
+    });
   }
 
   /* ----------------------------------------------------------- folder versions */
@@ -1569,18 +1627,25 @@
 
   /* ------------------------------------------------------------------ update */
 
-  async function checkUpdates(manual) {
+  function applyUpdateState(r) {
+    state.update = r || { available: false };
     const btn = $('#btnUpdate');
-    if (btn) btn.classList.add('busy');
+    if (!btn) return;
+    btn.hidden = !state.update.available;
+    btn.classList.toggle('has-update', !!state.update.available);
+    const label = state.update.available
+      ? `Update to ${state.update.version}`
+      : (state.update.error || 'Check for updates');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+
+  async function checkUpdates(manual, force = false) {
+    const btn = $('#btnUpdate');
+    if (btn && !btn.hidden) btn.classList.add('busy');
     try {
-      const r = await post('app.checkUpdate');
-      state.update = r || { available: false };
-      if (btn) {
-        btn.classList.toggle('has-update', !!state.update.available);
-        btn.title = state.update.available
-          ? `Update to ${state.update.version}`
-          : (state.update.error || 'Check for updates');
-      }
+      const r = await post('app.checkUpdate', { force: !!force });
+      applyUpdateState(r);
       if (manual) {
         if (state.update.error) toast(state.update.error);
         else if (!state.update.available) toast('You are up to date', 'success');
@@ -1595,7 +1660,7 @@
   async function applyUpdate() {
     try {
       if (!state.update || !state.update.available) {
-        await checkUpdates(true);
+        await checkUpdates(true, true);
         if (!state.update || !state.update.available) return;
       }
       await post('app.applyUpdate');
@@ -1904,7 +1969,7 @@
         pop.append(
           item(paused ? 'play' : 'pause', paused ? 'Resume sync' : 'Pause sync', () => $('#btnPauseResume').click()),
           item('transfer', 'Upgrade storage', upgradeStorage),
-          item('refresh', 'Check for updates', () => checkUpdates(true)),
+          item('refresh', 'Check for updates', () => checkUpdates(true, true)),
           item('signout', 'Sign out', () => $('#btnLogout').click(), 'danger')
         );
       } else {
@@ -1952,14 +2017,29 @@
 
     on('#btnAddFolderTop', 'click', addFolderFlow);
     on('#btnAddFolderFiles', 'click', addFolderFlow);
-    // Side mouse buttons: 4 = back, 5 = forward through the folders visited on the Files page.
+    // WPF captures the physical side buttons and sends nav.history; DOM mouseup is a fallback
+    // for hosts that do deliver XBUTTON events. The timestamp prevents a double navigation.
+    const sideButtonStamp = { 3: 0, 4: 0 };
+    const handleSideButton = (dir) => {
+      if (!dir) return;
+      sideButtonStamp[dir < 0 ? 3 : 4] = Date.now() + 350;
+      const modal = $('#versionsModal');
+      if (modal && !modal.hidden) { if (dir < 0) closeVersions(); return; }
+      closeFolderMenu();
+      filesHistoryGo(dir);
+    };
     document.addEventListener('mouseup', (e) => {
       if (e.button !== 3 && e.button !== 4) return;
+      if (Date.now() < sideButtonStamp[e.button]) return;
       e.preventDefault();
-      const modal = $('#versionsModal');
-      if (modal && !modal.hidden) { if (e.button === 3) closeVersions(); return; }
-      closeFolderMenu();
-      filesHistoryGo(e.button === 3 ? -1 : 1);
+      handleSideButton(e.button === 3 ? -1 : 1);
+    });
+    onEvent('nav.history', (d) => {
+      const dir = Number(d && d.dir) || 0;
+      if (!dir) return;
+      handleSideButton(dir);
+      // The native event is consumed by WPF; stamp both buttons so a stray DOM mouseup is ignored.
+      sideButtonStamp[3] = sideButtonStamp[4] = Date.now() + 350;
     });
     on('#btnSessionSignIn', 'click', () => requestPage('account'));
     on('#binHead', 'click', (e) => {
@@ -2030,7 +2110,7 @@
 
     on('#btnUpdate', 'click', () => {
       if (state.update && state.update.available) applyUpdate();
-      else checkUpdates(true);
+      else checkUpdates(true, true);
     });
 
     on('#binD', 'change', async () => {
@@ -2084,7 +2164,9 @@
     setupDashTabs();
     setupTxTabs();
     setupDropdowns();
+    setupDetailsModal();
     setupVersionModal();
+    onEvent('update', applyUpdateState);
     setupAccountPill();
     window.__confirmUnsavedClose = () => { handleCloseRequest(); };
     await refreshStatus();

@@ -180,8 +180,9 @@
       color: #fff;
     }
 
-    /* tabs: red text + straight red line under the selected one */
+    /* tabs: one red line that glides to the selected tab */
     nav {
+      position: relative;
       display: flex;
       gap: 6px;
       padding: 0 14px;
@@ -190,11 +191,12 @@
 
     nav button {
       position: relative;
+      z-index: 1;
       padding: 10px 10px 11px;
       font-size: 13px;
       font-weight: 500;
       color: var(--text);
-      transition: color .15s;
+      transition: color .22s var(--ease);
     }
 
     nav button:hover {
@@ -205,21 +207,19 @@
       color: var(--accent);
     }
 
-    nav button::after {
-      content: "";
+    .tab-glider {
       position: absolute;
       left: 0;
-      right: 0;
       bottom: -1px;
+      width: 0;
       height: 2px;
       border-radius: 2px 2px 0 0;
       background: var(--accent);
-      transform: scaleX(0);
-      transition: transform .2s var(--ease);
-    }
-
-    nav button.on::after {
-      transform: scaleX(1);
+      box-shadow: 0 0 12px rgba(242, 71, 77, .45);
+      transform: translateX(0);
+      transition: transform .28s var(--ease), width .28s var(--ease);
+      pointer-events: none;
+      will-change: transform, width;
     }
 
     /* ---------- middle (#151616): meters + list ---------- */
@@ -569,6 +569,7 @@
       <nav>
         <button class="on" data-tab="transfers">Transfers</button>
         <button data-tab="notifications">Notifications</button>
+        <span class="tab-glider" aria-hidden="true"></span>
       </nav>
     </div>
 
@@ -785,14 +786,31 @@
         draw();
       });
 
-      document.querySelectorAll('nav button').forEach(b => {
+      const tabButtons = [...document.querySelectorAll('nav button')];
+      const tabGlider = document.querySelector('.tab-glider');
+      const placeTabGlider = (animate = true) => {
+        const active = tabButtons.find(b => b.dataset.tab === tab);
+        if (!active || !tabGlider) return;
+        if (!animate) tabGlider.style.transition = 'none';
+        tabGlider.style.width = active.offsetWidth + 'px';
+        tabGlider.style.transform = `translateX(${active.offsetLeft}px)`;
+        if (!animate) {
+          tabGlider.getBoundingClientRect(); // commit the jump before restoring the transition
+          tabGlider.style.transition = '';
+        }
+      };
+
+      tabButtons.forEach(b => {
         b.addEventListener('click', () => {
           tab = b.dataset.tab;
-          document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
+          tabButtons.forEach(x => x.classList.toggle('on', x === b));
+          placeTabGlider();
           $('list').scrollTop = 0;
           draw();
         });
       });
+      window.addEventListener('resize', () => placeTabGlider(false));
+      requestAnimationFrame(() => placeTabGlider(false));
 
       const menu = $('menu');
       $('burger').addEventListener('click', e => { e.stopPropagation(); menu.hidden = !menu.hidden; });

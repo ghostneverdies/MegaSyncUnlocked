@@ -202,6 +202,9 @@ img {
     gap 0.3s var(--ease), padding 0.3s var(--ease), background 0.2s;
 }
 
+/* Author display rules would otherwise override the browser's hidden attribute. */
+.upd[hidden] { display: none; }
+
 .upd .glyph {
   font-size: 17px;
   flex: 0 0 auto;
@@ -2047,6 +2050,10 @@ img {
 
 .confirm-modal {
   width: min(440px, 100%);
+}
+
+.details-modal {
+  width: min(420px, 100%);
 }
 
 .modal-head {

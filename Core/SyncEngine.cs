@@ -225,6 +225,7 @@ public sealed class SyncEngine : IDisposable
                 var counts = _db.FolderCounts(folder.Id);
                 folder.FileCount = counts.files;
                 folder.VersionCount = counts.versions;
+                folder.TotalSize = counts.totalSize;
                 folder.LastSnapshotUtc = _db.FolderLastSnapshot(folder.Id);
             }
             catch { }

@@ -24,7 +24,7 @@
       </div>
       <div class="titlebar-spacer"></div>
       <div class="window-controls" aria-label="Window controls">
-        <button class="upd" id="btnUpdate" title="Check for updates" aria-label="Check for updates">
+        <button class="upd" id="btnUpdate" title="Check for updates" aria-label="Check for updates" hidden>
           <span class="glyph">&#xE74E;</span><span class="upd-t">Update</span>
         </button>
         <button class="wc" id="winMin" aria-label="Minimize" title="Minimize"><span
@@ -531,6 +531,32 @@
           <button class="btn primary" id="verRestore" hidden><span class="glyph">&#xE777;</span><span>Restore this
               file&hellip;</span></button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Folder details -->
+  <div class="modal-scrim" id="detailsModal" hidden>
+    <div class="modal details-modal" role="dialog" aria-modal="true" aria-labelledby="detailsTitle"
+      aria-describedby="detailsSub">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <div class="modal-title" id="detailsTitle">Folder details</div>
+          <div class="modal-sub" id="detailsSub">—</div>
+        </div>
+        <button class="icon-btn" id="detailsClose" title="Close" aria-label="Close"><span
+            class="glyph">&#xE8BB;</span></button>
+      </div>
+      <div class="status-rows">
+        <div class="status-row"><span class="status-k">Folders</span><span class="status-v" id="detailsFolders">—</span>
+        </div>
+        <div class="status-row"><span class="status-k">Files</span><span class="status-v" id="detailsFiles">—</span>
+        </div>
+        <div class="status-row"><span class="status-k">Total size</span><span class="status-v" id="detailsSize">—</span>
+        </div>
+      </div>
+      <div class="modal-foot confirm-actions">
+        <button class="btn primary" id="detailsDone">Done</button>
       </div>
     </div>
   </div>

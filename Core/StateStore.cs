@@ -429,7 +429,7 @@ VALUES(@fid,@c,@h,@s,@nid,@rp,@reason,@daily)";
         }
     }
 
-    public (int files, int versions) FolderCounts(long folderId)
+    public (int files, int versions, long totalSize) FolderCounts(long folderId)
     {
         lock (_lock)
         using (var c = Open())
@@ -437,11 +437,51 @@ VALUES(@fid,@c,@h,@s,@nid,@rp,@reason,@daily)";
         {
             cmd.CommandText = @"SELECT
  (SELECT COUNT(*) FROM files WHERE folder_id=@f),
- (SELECT COUNT(*) FROM versions v JOIN files fl ON fl.id=v.file_id WHERE fl.folder_id=@f)";
+ (SELECT COUNT(*) FROM versions v JOIN files fl ON fl.id=v.file_id WHERE fl.folder_id=@f),
+ (SELECT COALESCE(SUM(size),0) FROM files WHERE folder_id=@f AND state NOT IN ('DeletedLocal', 'Ignored'))";
             cmd.Parameters.AddWithValue("@f", folderId);
             using var r = cmd.ExecuteReader();
-            if (!r.Read()) return (0, 0);
-            return (r.GetInt32(0), r.GetInt32(1));
+            if (!r.Read()) return (0, 0, 0);
+            return (r.GetInt32(0), r.GetInt32(1), Convert.ToInt64(r[2]));
+        }
+    }
+
+    /// <summary>Counts folders/files/bytes under a backed-up prefix (or the whole folder when prefix is empty).</summary>
+    public (int folders, int files, long totalSize) FolderDetails(long folderId, string? prefix)
+    {
+        var scope = (prefix ?? "").Replace('\\', '/').Trim('/');
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT rel_path, size, state FROM files WHERE folder_id=@f";
+            cmd.Parameters.AddWithValue("@f", folderId);
+            using var r = cmd.ExecuteReader();
+            var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int files = 0; long total = 0;
+            while (r.Read())
+            {
+                var state = r.GetString(2);
+                if (state == nameof(FileState.DeletedLocal) || state == nameof(FileState.Ignored)) continue;
+                var rel = (r.GetString(0) ?? "").Replace('\\', '/');
+                string rest;
+                if (scope.Length == 0) rest = rel;
+                else if (rel.Equals(scope, StringComparison.OrdinalIgnoreCase)) continue;
+                else if (rel.StartsWith(scope + "/", StringComparison.OrdinalIgnoreCase)) rest = rel[(scope.Length + 1)..];
+                else continue;
+                if (rest.Length == 0) continue;
+                files++;
+                total += r.GetInt64(1);
+                var parts = rest.Split('/');
+                // every ancestor directory inside the scope counts as a folder
+                var acc = "";
+                for (int i = 0; i < parts.Length - 1; i++)
+                {
+                    acc = acc.Length == 0 ? parts[i] : acc + "/" + parts[i];
+                    dirs.Add(acc);
+                }
+            }
+            return (dirs.Count, files, total);
         }
     }
 
