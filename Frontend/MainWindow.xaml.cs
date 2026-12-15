@@ -16,6 +16,8 @@ public partial class MainWindow : Window
     private readonly MegaStore _mega;
     private readonly AppSettings _settings;
     private BridgeService? _bridge;
+    private MouseXButtonHook? _mouseXHook;
+    private IntPtr _windowHandle;
     private bool _ready;
     private bool _allowClose;
     private bool _settingsDirty;
@@ -243,16 +245,22 @@ public partial class MainWindow : Window
                 {
                     try
                     {
-                        var up = await UpdateService.CheckAsync();
-                        return new { available = up != null, version = up?.Version, installed = UpdateService.IsInstalled(), configured = UpdateService.IsConfigured, error = (string?)null };
+                        var force = (bool?)msg["force"] ?? false;
+                        var up = await UpdateService.CheckAsync(force, _settings, _db);
+                        return UpdateState(up);
                     }
                     catch (Exception ex)
                     {
-                        return new { available = false, version = (string?)null, installed = UpdateService.IsInstalled(), configured = UpdateService.IsConfigured, error = ex.Message };
+                        return UpdateState(null, ex.Message);
                     }
                 }
             case "app.applyUpdate":
-                { var up = UpdateService.Latest ?? await UpdateService.CheckAsync(); if (up != null) await UpdateService.ApplyAsync(up); return null; }
+                {
+                    var up = UpdateService.Latest ?? UpdateService.Cached(_settings)
+                        ?? await UpdateService.CheckAsync(true, _settings, _db);
+                    if (up != null) await UpdateService.ApplyAsync(up);
+                    return null;
+                }
             case "app.openUrl":
                 {
                     var uri = new Uri((string)msg["url"]!);
@@ -293,6 +301,8 @@ public partial class MainWindow : Window
                 return ListFolderVersions((long)msg["folderId"]!, (string?)msg["prefix"]);
             case "app.listEntries":
                 return ListEntries((long)msg["folderId"]!, (string?)msg["prefix"]);
+            case "app.folderDetails":
+                return FolderDetails((long)msg["folderId"]!, (string?)msg["prefix"]);
             case "app.searchEntries":
                 return SearchEntries((string?)msg["query"]);
             case "app.restoreFileAt":
@@ -376,6 +386,13 @@ public partial class MainWindow : Window
         return _db.ListVersions(fileId, 500).Select(v => new VersionDto {
             Id=v.Id, FileId=v.FileId, CreatedUtc=v.CreatedUtc.ToString("o"), Hash=v.Hash, Size=v.Size, Reason=v.Reason, IsDailyCheckpoint=v.IsDailyCheckpoint, RemotePath=v.RemotePath
         }).ToList();
+    }
+
+    /// <summary>Counts folders, files and bytes under a backed-up prefix (or the whole folder).</summary>
+    private object FolderDetails(long folderId, string? prefix)
+    {
+        var d = _db.FolderDetails(folderId, prefix);
+        return new { folders = d.folders, files = d.files, totalSize = d.totalSize };
     }
 
     /// <summary>
@@ -695,6 +712,22 @@ public partial class MainWindow : Window
 
     private void PostWindowState() => _bridge?.SendEvent("window.state", new { maximized = WindowState == WindowState.Maximized });
 
+    private object UpdateState(UpdateInfo? up, string? error = null) => new
+    {
+        available = up != null,
+        version = up?.Version,
+        current = UpdateService.CurrentVersion,
+        releaseUrl = up?.ReleaseUrl,
+        installed = UpdateService.IsInstalled(),
+        portable = !UpdateService.IsInstalled(),
+        configured = UpdateService.IsConfigured,
+        error
+    };
+
+    /// <summary>Pushed by the app-level updater timer so the title-bar button follows detected updates.</summary>
+    public void PostUpdate(UpdateInfo? up, string? error = null)
+        => _bridge?.SendEvent("update", UpdateState(up, error));
+
     private void Window_StateChanged(object? sender, EventArgs e) => PostWindowState();
 
     private void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
@@ -743,8 +776,29 @@ public partial class MainWindow : Window
     {
         base.OnSourceInitialized(e);
         var handle = new WindowInteropHelper(this).Handle;
+        _windowHandle = handle;
         HwndSource.FromHwnd(handle)?.AddHook(WndProc);
         ApplyDwmFrame(handle);
+        try
+        {
+            _mouseXHook = new MouseXButtonHook(
+                hwnd => hwnd == _windowHandle || IsChild(_windowHandle, hwnd),
+                dir => Dispatcher.BeginInvoke(() => OnMouseXButton(dir)));
+        }
+        catch (Exception ex) { Logger.Warn("Side-button hook unavailable: " + ex.Message); }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _mouseXHook?.Dispose();
+        _mouseXHook = null;
+        base.OnClosed(e);
+    }
+
+    private void OnMouseXButton(int dir)
+    {
+        if (!_ready || Web.CoreWebView2 == null) return;
+        _bridge?.SendEvent("nav.history", new { dir });
     }
 
     private static void ApplyDwmFrame(IntPtr handle)
@@ -813,6 +867,7 @@ public partial class MainWindow : Window
     private const uint MONITOR_DEFAULTTONEAREST = 2;
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
