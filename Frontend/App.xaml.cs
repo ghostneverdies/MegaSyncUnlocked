@@ -3,6 +3,7 @@ using System.IO;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using H.NotifyIcon;
 using MegaSyncUnlocked.Core;
 using MegaSyncUnlocked.Frontend;
@@ -21,6 +22,7 @@ public partial class App : Application
     private AppSettings? _settings;
     private Wpf.Ui.Controls.SymbolIcon? _trayStatusIcon;
     private System.Windows.Controls.TextBlock? _trayStatusText;
+    private DispatcherTimer? _updateTimer;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -85,6 +87,7 @@ public partial class App : Application
 
             SetupTray();
             _engine.Start();
+            StartUpdateChecks();
 
             if (!_settings.StartMinimized)
             {
@@ -251,16 +254,52 @@ public partial class App : Application
         };
     }
 
+    /// <summary>
+    /// Checks at startup and then every 12 hours. The successful check time is persisted in settings,
+    /// so closing the app does not reset the interval and an overdue check runs on the next launch.
+    /// </summary>
+    private void StartUpdateChecks()
+    {
+        _updateTimer?.Stop();
+        _updateTimer = new DispatcherTimer { Interval = UpdateService.CheckInterval };
+        _updateTimer.Tick += async (_, _) => await CheckUpdatesFromAppAsync(false);
+        _updateTimer.Start();
+        _ = CheckUpdatesFromAppAsync(false);
+    }
+
+    private async Task CheckUpdatesFromAppAsync(bool force)
+    {
+        try
+        {
+            var up = await Task.Run(() => UpdateService.CheckAsync(force, _settings, _db));
+            _main?.PostUpdate(up);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn("Background update check failed: " + ex.Message);
+            _main?.PostUpdate(null, ex.Message);
+        }
+    }
+
     private async Task CheckUpdatesFromTray()
     {
         try
         {
-            var up = await UpdateService.CheckAsync();
-            if (up == null) { System.Windows.MessageBox.Show("MegaSyncUnlocked is up to date.", "Updates"); return; }
-            await UpdateService.ApplyAsync(up);
+            var up = await Task.Run(() => UpdateService.CheckAsync(true, _settings, _db));
+            _main?.PostUpdate(up);
+            if (up == null)
+            {
+                MessageBox.Show("MegaSyncUnlocked is up to date.", "Updates");
+                return;
+            }
+
+            var answer = MessageBox.Show(
+                $"Version {up.Version} is available (installed: {UpdateService.CurrentVersion}).\nInstall it now?",
+                "Update available", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (answer == MessageBoxResult.Yes) await UpdateService.ApplyAsync(up);
         }
-        catch (InvalidOperationException ex) { System.Windows.MessageBox.Show(ex.Message, "Updates"); }
-        catch (Exception ex) { Logger.Error("Update check failed", ex); System.Windows.MessageBox.Show("Could not check for updates.", "Updates"); }
+        catch (InvalidOperationException ex) { MessageBox.Show(ex.Message, "Updates"); }
+        catch (Exception ex) { Logger.Error("Update check failed", ex); MessageBox.Show("Could not check for updates.", "Updates"); }
     }
 
     private void TogglePopup()
@@ -277,6 +316,7 @@ public partial class App : Application
     public void Quit()
     {
         Logger.Info("Quit requested");
+        _updateTimer?.Stop();
         try { _engine?.Dispose(); } catch { }
         try { _tray?.Dispose(); } catch { }
         try { _main?.AllowClose(); _main?.Close(); } catch { }
@@ -287,6 +327,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _updateTimer?.Stop();
         try { _engine?.Dispose(); } catch { }
         try { _tray?.Dispose(); } catch { }
         base.OnExit(e);
