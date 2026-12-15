@@ -12,12 +12,12 @@ public partial class TrayPopupWindow : Window
     private readonly StateStore _db;
     private readonly MegaStore _mega;
     private readonly AppSettings _settings;
-    private readonly Action _openMain;
+    private readonly Action<string?, string?> _openMain;
     private BridgeService? _bridge;
     private bool _ready;
     private readonly TaskCompletionSource<bool> _initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public TrayPopupWindow(StateStore db, MegaStore mega, SyncEngine engine, AppSettings settings, Action openMain)
+    public TrayPopupWindow(StateStore db, MegaStore mega, SyncEngine engine, AppSettings settings, Action<string?, string?> openMain)
     {
         _db = db; _mega = mega; _engine = engine; _settings = settings; _openMain = openMain;
         InitializeComponent();
@@ -34,6 +34,7 @@ public partial class TrayPopupWindow : Window
         {
             _bridge = new BridgeService(Web, HandleBridgeAsync);
             await _bridge.InitializeAsync("popup.html");
+            Web.DefaultBackgroundColor = System.Drawing.Color.FromArgb(0x15, 0x16, 0x16);
             _engine.StatusChanged += () => _bridge?.SendEvent("status", PopupStatus());
             _bridge.SendEvent("status", PopupStatus());
             Logger.Info("TrayPopup WebView initialized");
@@ -116,7 +117,13 @@ public partial class TrayPopupWindow : Window
             case "app.pause": _engine.Pause(true); return PopupStatus();
             case "app.resume": _engine.Pause(false); return PopupStatus();
             case "app.openMain":
-                Dispatcher.Invoke(() => { Hide(); _openMain(); });
+                Dispatcher.Invoke(() => { Hide(); _openMain(null, null); });
+                return null;
+            case "app.openTransfers":
+                Dispatcher.Invoke(() => { Hide(); _openMain("transfers", null); });
+                return null;
+            case "app.addBackup":
+                Dispatcher.Invoke(() => { Hide(); _openMain("files", "addFolder"); });
                 return null;
             case "app.quit":
                 Dispatcher.Invoke(() => ((App)Application.Current).Quit());
