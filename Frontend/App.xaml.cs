@@ -47,6 +47,13 @@ public partial class App : Application
             _db = new StateStore(AppConfig.DbPath);
             var dbSettings = _db.LoadSettings();
             if (dbSettings != null) _settings = dbSettings;
+            // The installer registers the app for startup. Reflect that in the setting, otherwise the
+            // next settings save would remove the entry again.
+            if (!_settings.StartWithWindows && AppConfig.IsStartupRegistered())
+            {
+                _settings.StartWithWindows = true;
+                try { _db.SaveSettings(_settings); AppConfig.SaveSettings(_settings); } catch { }
+            }
             _mega = new MegaStore();
             _engine = new SyncEngine(_db, _mega, _settings);
 
