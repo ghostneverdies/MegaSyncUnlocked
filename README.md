@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/icon.png" alt="MegaSyncUnlocked" width="128" height="128">
+<img src="Frontend/Assets/app.ico" alt="MegaSyncUnlocked" width="128" height="128">
 
 # MegaSyncUnlocked
 
@@ -22,15 +22,11 @@ Back up folders and whole disks to MEGA, with a version history you control.
 
 </div>
 
-<br>
-
-<div align="center">
-  <img src="docs/screenshots/files.png" alt="Files and versions" width="780">
-</div>
-
 ## What it does
 
 MegaSyncUnlocked watches the folders you pick and uploads changes to your MEGA account as ordinary files. It does not mirror deletions. Every time a file changes, the new content is saved as a separate version, so you can go back to an earlier copy of a document, or rewind a whole folder to how it looked at a given time.
+
+It is meant as a free alternative to the official MEGA desktop app for the job most people use it for: keeping folders backed up to MEGA. There is no paid tier and nothing in the app is locked. It signs in with your own account and talks to MEGA through the public API, using the community [MegaApiClient](https://github.com/gpailler/MegaApiClient) library. It does not bypass or work around any of MEGA's limits, so the storage and transfer quotas of your account still apply.
 
 It is built for the case where regular sync is the wrong tool: you want a safety net behind your files, not a second copy that changes whenever the first one does.
 
@@ -71,12 +67,6 @@ Each release also lists a `SHA256SUMS.txt` file if you want to verify the downlo
 
 Everything is stored under `/Apps/MegaSyncUnlocked` on your MEGA account. The folder name can be changed in Settings.
 
-<div align="center">
-  <img src="docs/screenshots/tray.png" alt="Tray popup" width="320">
-  &nbsp;&nbsp;
-  <img src="docs/screenshots/transfers.png" alt="Transfers page" width="520">
-</div>
-
 ## How versioning works
 
 1. A file changes on disk.
@@ -115,14 +105,9 @@ iscc /DAppVersion=1.0.0 /DPublishDir=%CD%\artifacts\publish packaging\MegaSyncUn
 
 The second command needs [Inno Setup 6](https://jrsoftware.org/isinfo.php). The installer is written to `dist\`.
 
-## Releasing
+## Releases
 
-Releases are built by the [Release workflow](.github/workflows/release.yml). Pushing a tag such as `v1.0.1` builds the installer and the portable ZIP on a Windows runner and attaches both, plus checksums, to a GitHub release. The tag is the version number. Running the workflow by hand builds the same files as downloadable artifacts without publishing anything.
-
-```powershell
-git tag v1.0.1
-git push origin v1.0.1
-```
+Builds are produced with GitHub Actions, which compiles the app, creates the installer and the portable ZIP, and attaches them to the release page together with checksums.
 
 ## Notes
 
