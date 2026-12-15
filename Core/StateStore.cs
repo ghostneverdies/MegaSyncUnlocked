@@ -380,6 +380,55 @@ VALUES(@fid,@c,@h,@s,@nid,@rp,@reason,@daily)";
         }
     }
 
+    public string? FolderLastSnapshot(long folderId)
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT MAX(last_snapshot_utc) FROM files WHERE folder_id=@f";
+            cmd.Parameters.AddWithValue("@f", folderId);
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
+    /// <summary>Most recent successful upload of any file; used so "Last sync" survives restarts.</summary>
+    public DateTime? LastSnapshotOverall()
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT MAX(last_snapshot_utc) FROM files";
+            var v = cmd.ExecuteScalar() as string;
+            if (string.IsNullOrWhiteSpace(v)) return null;
+            return DateTime.TryParse(v, null, System.Globalization.DateTimeStyles.RoundtripKind, out var d) ? d.ToUniversalTime() : null;
+        }
+    }
+
+    /// <summary>Points every folder (and stored version path) that used the old MEGA root at the new one.</summary>
+    public void RenameRemoteRoot(string oldRoot, string newRoot)
+    {
+        lock (_lock)
+        using (var c = Open())
+        {
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE watched_folders SET remote_root=@n WHERE lower(remote_root)=lower(@o)";
+                cmd.Parameters.AddWithValue("@n", newRoot);
+                cmd.Parameters.AddWithValue("@o", oldRoot);
+                cmd.ExecuteNonQuery();
+            }
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE versions SET remote_path=@n || substr(remote_path, length(@o)+1) WHERE lower(substr(remote_path,1,length(@o)+1))=lower(@o || '/')";
+                cmd.Parameters.AddWithValue("@n", newRoot);
+                cmd.Parameters.AddWithValue("@o", oldRoot);
+                cmd.ExecuteNonQuery();
+            }
+        }
+    }
+
     public (int files, int versions) FolderCounts(long folderId)
     {
         lock (_lock)
@@ -444,6 +493,17 @@ VALUES(@fid,@c,@h,@s,@nid,@rp,@reason,@daily)";
             var list = new List<FileRecord>();
             while (r.Read()) list.Add(ReadFile(r));
             return list;
+        }
+    }
+
+    public int CountPending()
+    {
+        lock (_lock)
+        using (var c = Open())
+        using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT COUNT(*) FROM files WHERE pending_snapshot=1 OR state IN ('Pending','Error')";
+            return Convert.ToInt32(cmd.ExecuteScalar());
         }
     }
 
