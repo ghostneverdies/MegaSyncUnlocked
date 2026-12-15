@@ -31,8 +31,18 @@ public sealed class BridgeService
         var core = _web.CoreWebView2;
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = false;
-        core.Settings.AreDevToolsEnabled = true; // helpful for open source dev
-        core.Settings.IsZoomControlEnabled = true;
+        // Behave like a native app window, not a browser.
+        core.Settings.AreDevToolsEnabled = false;
+        core.Settings.AreBrowserAcceleratorKeysEnabled = false; // F5, Ctrl+R, F12, Ctrl+Shift+I, Ctrl+P, Alt+Left ...
+        core.Settings.IsZoomControlEnabled = false;
+        core.Settings.IsPinchZoomEnabled = false;
+        core.Settings.IsSwipeNavigationEnabled = false;
+        core.Settings.IsPasswordAutosaveEnabled = false;
+        core.Settings.IsGeneralAutofillEnabled = false;
+        core.Settings.IsBuiltInErrorPageEnabled = false;
+        core.Settings.AreHostObjectsAllowed = false;
+        core.PermissionRequested += (_, a) => a.State = CoreWebView2PermissionState.Deny;
+        core.DownloadStarting += (_, a) => a.Cancel = true;
         var uiDir = AppConfig.UiDir;
         Directory.CreateDirectory(uiDir);
         core.SetVirtualHostNameToFolderMapping("app.local", uiDir, CoreWebView2HostResourceAccessKind.Allow);
