@@ -64,7 +64,8 @@ public partial class App : Application
                 catch (Exception ex)
                 {
                     Logger.Warn("Session restore failed: " + ex.Message);
-                    _db.AddActivity("warn", "MEGA session restore failed: " + ex.Message);
+                    if (MegaStore.IsSessionError(ex)) _engine.OnSessionLost(ex.Message);
+                    else _db.AddActivity("warn", "MEGA session restore failed: " + ex.Message);
                 }
             });
 
@@ -79,7 +80,7 @@ public partial class App : Application
                 return;
             }
 
-            _popup = new TrayPopupWindow(_db, _mega, _engine, _settings, () => _main.ShowFromTray());
+            _popup = new TrayPopupWindow(_db, _mega, _engine, _settings, (page, action) => _main.ShowFromTray(page, action));
             _ = _popup.WarmUpAsync();
 
             SetupTray();
