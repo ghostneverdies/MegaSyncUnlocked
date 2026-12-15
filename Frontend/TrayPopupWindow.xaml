@@ -5,19 +5,19 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
     Title="MegaSyncUnlocked"
-    Width="390"
-    Height="520"
-    MinWidth="390"
+    Width="400"
+    Height="560"
+    MinWidth="400"
     MinHeight="420"
     ShowInTaskbar="False"
     ResizeMode="NoResize"
     WindowStyle="None"
     AllowsTransparency="False"
-    Background="#0F1115"
+    Background="#151616"
     Topmost="True"
     Deactivated="Window_Deactivated"
     Loaded="Window_Loaded">
-    <Border BorderBrush="#22FFFFFF" BorderThickness="1" CornerRadius="10" Background="#0F1115">
+    <Border BorderBrush="#22FFFFFF" BorderThickness="1" CornerRadius="10" Background="#151616">
         <wv2:WebView2 x:Name="Web" />
     </Border>
 </Window>
