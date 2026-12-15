@@ -1,6 +1,4 @@
-﻿using System;
-
-namespace MegaSyncUnlocked.Core;
+﻿namespace MegaSyncUnlocked.Core;
 
 public enum SyncStatus { Idle, Syncing, Paused, Error }
 public enum FileState { New, Pending, Syncing, Synced, DeletedLocal, Error, Ignored }
