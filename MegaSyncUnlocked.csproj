@@ -9,7 +9,7 @@
     <RootNamespace>MegaSyncUnlocked</RootNamespace>
     <ApplicationIcon>Frontend\Assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.1.0</Version>
+    <Version>1.0.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
