@@ -169,6 +169,16 @@ public partial class MainWindow : Window
 
     private async Task<object?> HandleBridgeAsync(JObject msg)
     {
+        try { return await HandleBridgeCoreAsync(msg); }
+        catch (Exception ex) when (MegaStore.IsSessionError(ex))
+        {
+            _engine.OnSessionLost(ex.Message);
+            throw new InvalidOperationException("Your MEGA session ended. Please sign in again.");
+        }
+    }
+
+    private async Task<object?> HandleBridgeCoreAsync(JObject msg)
+    {
         var type = (string?)msg["type"] ?? "";
         switch (type)
         {
@@ -203,11 +213,17 @@ public partial class MainWindow : Window
             case "app.resume":
                 _engine.Pause(false); return _engine.GetStatus();
             case "app.scanNow":
-                await _engine.ScanNowAsync();
+                // Runs in the background: a full scan can take very long and must not block the UI call.
+                _ = Task.Run(async () => { try { await _engine.ScanNowAsync(); } catch (Exception ex) { Logger.Warn("Scan failed: " + ex.Message); } });
+                await Task.Delay(60);
                 return _engine.GetStatus();
             case "app.scanFolder":
-                await _engine.ScanFolderAsync((long)msg["folderId"]!);
-                return _engine.GetStatus();
+                {
+                    var scanId = (long)msg["folderId"]!;
+                    _ = Task.Run(async () => { try { await _engine.ScanFolderAsync(scanId); } catch (Exception ex) { Logger.Warn("Folder scan failed: " + ex.Message); } });
+                    await Task.Delay(60);
+                    return _engine.GetStatus();
+                }
             case "app.setSettingsDirty":
                 Dispatcher.Invoke(() => _settingsDirty = (bool?)msg["dirty"] ?? false);
                 return null;
@@ -245,7 +261,20 @@ public partial class MainWindow : Window
                     return null;
                 }
             case "app.bin":
-                return new { days = _settings.RecycleDays, files = _db.ListAllFiles().Where(f => f.State == FileState.DeletedLocal).Select(f => new { id = f.Id, path = f.RelPath, at = f.DeletedLocalUtc }).ToArray() };
+                {
+                    var roots = _db.GetFolders().ToDictionary(f => f.Id, f => f.LocalPath);
+                    var deleted = _db.ListAllFiles().Where(f => f.State == FileState.DeletedLocal)
+                        .Select(f => new
+                        {
+                            id = f.Id,
+                            path = f.RelPath,
+                            name = Path.GetFileName(f.RelPath),
+                            root = roots.TryGetValue(f.FolderId, out var rp) ? rp : "",
+                            size = f.Size,
+                            at = f.DeletedLocalUtc
+                        }).ToArray();
+                    return new { days = _settings.RecycleDays, files = deleted };
+                }
             case "app.binDays":
                 _settings.RecycleDays = (int)msg["days"]!; _db.SaveSettings(_settings); return null;
             case "app.binRestore":
@@ -356,11 +385,14 @@ public partial class MainWindow : Window
     private object ListEntries(long folderId, string? prefix)
     {
         var scope = VersionService.NormalizePrefix(prefix);
+        var root = _db.GetFolders().FirstOrDefault(f => f.Id == folderId)?.LocalPath ?? "";
         var files = _db.ListFiles(folderId, 100000);
         var dirs = new Dictionary<string, (int Count, long Size, DateTime? Latest)>(StringComparer.OrdinalIgnoreCase);
+        var direct = new List<FileRecord>();
         foreach (var f in files)
         {
-            if (f.State == FileState.DeletedLocal) continue;
+            if (f.State == FileState.DeletedLocal || f.State == FileState.Ignored) continue;
+            if (root.Length > 0 && SyncEngine.IsSelfPath(Path.Combine(root, f.RelPath))) continue;
             var rel = f.RelPath.Replace('\\', '/');
             if (scope.Length > 0)
             {
@@ -368,14 +400,20 @@ public partial class MainWindow : Window
                 rel = rel[(scope.Length + 1)..];
             }
             var slash = rel.IndexOf('/');
-            if (slash <= 0) continue;
+            if (slash < 0)
+            {
+                if (rel.Length > 0) direct.Add(f);
+                continue;
+            }
+            if (slash == 0) continue;
             var name = rel[..slash];
             dirs.TryGetValue(name, out var agg);
             var latest = f.LastSnapshotUtc;
             if (latest != null && (agg.Latest == null || latest > agg.Latest)) agg.Latest = latest;
             dirs[name] = (agg.Count + 1, agg.Size + f.Size, agg.Latest);
         }
-        return dirs
+
+        var folders = dirs
             .OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase)
             .Select(k => new
             {
@@ -386,6 +424,25 @@ public partial class MainWindow : Window
                 lastSnapshotUtc = k.Value.Latest?.ToString("o")
             })
             .ToList();
+
+        const int maxFiles = 1000;
+        var fileRows = direct
+            .OrderBy(f => f.RelPath, StringComparer.OrdinalIgnoreCase)
+            .Take(maxFiles)
+            .Select(f => new
+            {
+                fileId = f.Id,
+                name = Path.GetFileName(f.RelPath),
+                relPath = f.RelPath,
+                prefix = scope,
+                size = f.Size,
+                state = f.State.ToString(),
+                versionCount = _db.CountVersions(f.Id),
+                lastSnapshotUtc = f.LastSnapshotUtc?.ToString("o")
+            })
+            .ToList();
+
+        return new { folders, files = fileRows, fileTotal = direct.Count };
     }
 
     /// <summary>
@@ -659,7 +716,7 @@ public partial class MainWindow : Window
         Logger.Debug("MainWindow hidden to tray");
     }
 
-    public void ShowFromTray()
+    public void ShowFromTray(string? page = null, string? action = null)
     {
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
@@ -667,6 +724,8 @@ public partial class MainWindow : Window
         Topmost = true; Topmost = false; Focus();
         QueueWebRepaint();
         PostWindowState();
+        if (!string.IsNullOrEmpty(page) || !string.IsNullOrEmpty(action))
+            _bridge?.SendEvent("navigate", new { page, action });
     }
 
     private void BeginWindowDrag()
