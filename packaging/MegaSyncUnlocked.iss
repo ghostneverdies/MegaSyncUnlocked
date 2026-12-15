@@ -7,11 +7,13 @@
 ;
 ; The installer writes install.mutex into the install directory. UpdateService uses
 ; that file to tell an installed copy (update in place) from a portable copy
-; (open the releases page). Portable ZIPs must not contain install.mutex.
+; (download the release ZIP and replace its own files). Portable ZIPs must not contain install.mutex.
 
 #define AppName "MegaSyncUnlocked"
 #define AppExe "MegaSyncUnlocked.exe"
-#define AppVersion "0.1.0"
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
 #define PublishDir "..\bin\Release\net8.0-windows\publish"
 
 [Setup]
@@ -49,6 +51,9 @@ Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExe}"""; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
