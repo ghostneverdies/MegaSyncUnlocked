@@ -4,7 +4,7 @@
   const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
   const on = (s, ev, fn) => { const el = $(s); if (el) el.addEventListener(ev, fn); };
 
-  const PAGES = ['dashboard', 'files', 'bin', 'settings', 'account'];
+  const PAGES = ['dashboard', 'transfers', 'files', 'bin', 'settings', 'account'];
 
   const state = {
     status: null,
@@ -15,11 +15,13 @@
     paused: null,
     bannerHidden: false,
     dashView: 'activity',
+    txView: 'all',
+    txSig: '',
     settingsLoaded: false,
     settingsBaseline: null,
     dirty: false,
     unsavedOpen: false,
-    files: { folderId: null, folder: null, prefix: '', crumbs: [], token: 0, sig: '' },
+    files: { folderId: null, folder: null, prefix: '', crumbs: [], token: 0, sig: '', back: [], fwd: [], sort: { key: 'name', dir: 1 }, xitems: [] },
     search: { query: '', active: false, token: 0, timer: 0 },
     activitySig: '',
     rowMenu: null,
@@ -30,7 +32,7 @@
     verPick: null,
     verPicker: null,
     verToken: 0,
-    bin: { days: 7, files: [] },
+    bin: { days: 7, files: [], sort: { key: 'del', dir: -1 } },
     binArmed: false,
     binTimer: 0
   };
@@ -235,7 +237,7 @@
     });
     moveNavGlider();
     requestAnimationFrame(placeVisibleGliders);
-    if (name === 'files') { clearSearch({ rerender: false }); resetFilesRoot(); }
+    if (name === 'files') { clearSearch({ rerender: false }); resetFilesRoot('clear'); }
     else clearSearch();
     if (name === 'bin') loadBin();
   }
@@ -303,8 +305,17 @@
       }
     }
 
+    const expired = !!s.sessionExpired && !signed;
+    if ($('#sessionBanner')) $('#sessionBanner').hidden = !expired;
+    if (expired && !state.sessionNoticed) {
+      state.sessionNoticed = true;
+      toast('Your MEGA session ended. Please sign in again.', 'error');
+    }
+    if (!expired) state.sessionNoticed = false;
+
     renderBackupFolders(s.folders || []);
     renderActivity(s.recent || []);
+    renderTransfers(s);
     if (!state.settingsLoaded) fillSettings(c);
   }
 
@@ -372,7 +383,41 @@
     openFolder(fs.folder, crumb.prefix || '', fs.crumbs.slice(0, index + 1));
   }
 
-  function resetFilesRoot() {
+  function filesSnapshot() {
+    const fs = state.files;
+    return { folder: fs.folder, prefix: fs.prefix || '', crumbs: (fs.crumbs || []).slice() };
+  }
+
+  // Records where we were before moving somewhere new (Explorer-style back/forward stacks).
+  function pushFilesHistory(targetFolder, targetPrefix) {
+    const fs = state.files;
+    const sameFolder = (fs.folder ? fs.folder.id : null) === (targetFolder ? targetFolder.id : null);
+    if (sameFolder && (fs.prefix || '') === (targetPrefix || '')) return;
+    fs.back.push(filesSnapshot());
+    if (fs.back.length > 60) fs.back.shift();
+    fs.fwd.length = 0;
+  }
+
+  function filesHistoryGo(dir) {
+    const fs = state.files;
+    if (state.page !== 'files') return;
+    const from = dir < 0 ? fs.back : fs.fwd;
+    const to = dir < 0 ? fs.fwd : fs.back;
+    const known = new Set(((state.status && state.status.folders) || []).map(f => f.id));
+    let target = null;
+    while (from.length) {
+      const t = from.pop();
+      if (!t.folder || known.has(t.folder.id)) { target = t; break; }
+    }
+    if (!target) return;
+    to.push(filesSnapshot());
+    if (!target.folder) resetFilesRoot('hist');
+    else openFolder(target.folder, target.prefix, target.crumbs, true);
+  }
+
+  function resetFilesRoot(mode) {
+    if (mode === 'clear') { state.files.back.length = 0; state.files.fwd.length = 0; }
+    else if (mode !== 'hist') pushFilesHistory(null, '');
     clearSearch({ rerender: false });
     state.files.folderId = null;
     state.files.folder = null;
@@ -384,60 +429,146 @@
     renderBackupFolders((state.status && state.status.folders) || []);
   }
 
+  /* ------------------------------------------------- Explorer-style table */
+
+  function fmtModified(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const sameYear = d.getFullYear() === new Date().getFullYear();
+    return d.toLocaleDateString(undefined, sameYear
+      ? { month: 'long', day: 'numeric' }
+      : { month: 'long', day: 'numeric', year: 'numeric' });
+  }
+
+  const CHEVRON = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>';
+
+  function xCompare(a, b) {
+    if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1; // folders always on top
+    const { key, dir } = state.files.sort;
+    let r = 0;
+    if (key === 'mod') r = (a.modTs || 0) - (b.modTs || 0);
+    else if (key === 'size') r = (a.sizeNum || 0) - (b.sizeNum || 0);
+    if (key === 'name' || r === 0) {
+      const byName = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+      return key === 'name' ? byName * dir : (r !== 0 ? r * dir : byName);
+    }
+    return r * dir;
+  }
+
+  function xHeadEl(list) {
+    const { key, dir } = state.files.sort;
+    const h = document.createElement('div');
+    h.className = 'xhead';
+    const btn = (k, label) =>
+      `<button type="button" data-k="${k}" class="${key === k ? 'on' : ''}">${label}<i>${key === k ? (dir > 0 ? '↑' : '↓') : CHEVRON}</i></button>`;
+    h.innerHTML = `<span class="xh-icon"><span class="glyph">${window.ic ? window.ic('file') : ''}</span></span>${btn('name', 'Name')}${btn('mod', 'Modified')}${btn('size', 'File size')}<span></span>`;
+    h.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-k]');
+      if (!b) return;
+      const k = b.dataset.k;
+      if (state.files.sort.key === k) state.files.sort.dir *= -1;
+      else state.files.sort = { key: k, dir: k === 'name' ? 1 : -1 };
+      renderX(list, state.files.xitems);
+    });
+    return h;
+  }
+
+  function xRowEl(it) {
+    const row = document.createElement('div');
+    row.className = 'xrow ' + it.kind;
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.title = it.tip || '';
+    row.innerHTML = `
+      <div class="x-icon">${it.icon}</div>
+      <div class="x-name">
+        <span class="x-title" title="${esc(it.title || it.name)}">${esc(it.name)}</span>
+        ${it.sub ? `<span class="x-sub" title="${esc(it.sub)}">${esc(it.sub)}</span>` : ''}
+      </div>
+      <div class="x-mod">${esc(fmtModified(it.modIso))}</div>
+      <div class="x-size">${esc(it.sizeText || '')}</div>
+      ${it.onMenu
+        ? `<button class="icon-btn x-menu" data-act="menu" title="${esc(it.menuTitle || 'Actions')}" aria-label="${esc(it.menuTitle || 'Actions')}"><span class="glyph">${window.ic ? window.ic('more') : '⋯'}</span></button>`
+        : '<span></span>'}`;
+    const mb = row.querySelector('[data-act="menu"]');
+    if (mb) mb.addEventListener('click', (e) => { e.stopPropagation(); it.onMenu(e.currentTarget); });
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      row.parentElement && row.parentElement.querySelectorAll('.xrow.sel').forEach(x => x.classList.remove('sel'));
+      row.classList.add('sel');
+    });
+    if (it.onOpen) {
+      row.addEventListener('dblclick', (e) => { if (!e.target.closest('button')) it.onOpen(); });
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); it.onOpen(); }
+      });
+    }
+    return row;
+  }
+
+  function renderX(list, items, extraFoot) {
+    if (!list) return;
+    state.files.xitems = items;
+    list.classList.add('xtable');
+    const sorted = items.slice().sort(xCompare);
+    const frag = document.createDocumentFragment();
+    frag.appendChild(xHeadEl(list));
+    sorted.forEach((it) => frag.appendChild(xRowEl(it)));
+    if (extraFoot) frag.appendChild(extraFoot);
+    list.replaceChildren(frag);
+  }
+
+  function xFolderItem(o) {
+    const n = Number(o.fileCount) || 0;
+    return {
+      kind: 'folder', name: o.name, title: o.title, sub: o.sub,
+      icon: folderIcon(n > 0 || o.full),
+      modIso: o.modIso, modTs: o.modIso ? new Date(o.modIso).getTime() : 0,
+      sizeText: `${n} item${n === 1 ? '' : 's'}`, sizeNum: n,
+      tip: 'Double-click to open', onOpen: o.onOpen, onMenu: o.onMenu, menuTitle: 'Folder actions'
+    };
+  }
+
+  function xFileItem(o) {
+    return {
+      kind: 'file', name: o.name, title: o.title, sub: o.sub,
+      icon: fileGlyph(o.name),
+      modIso: o.modIso, modTs: o.modIso ? new Date(o.modIso).getTime() : 0,
+      sizeText: fmtBytes(o.size), sizeNum: Number(o.size) || 0,
+      tip: 'Double-click for version history', onOpen: o.onOpen, onMenu: o.onOpen, menuTitle: 'Version history'
+    };
+  }
+
   function renderBackupFolders(folders) {
     if (state.files.folderId != null || state.search.active) return;
     const list = $('#backupList');
     if (!list) return;
-    const sig = JSON.stringify(folders.map(f => [f.id, f.localPath, f.fileCount, f.versionCount, f.enabled, f.remoteRoot]));
+    const sig = JSON.stringify(folders.map(f => [f.id, f.localPath, f.fileCount, f.versionCount, f.enabled, f.remoteRoot, f.lastSnapshotUtc]));
     if (state.files.sig === sig) return;
     state.files.sig = sig;
-    list.replaceChildren();
     if (!folders.length) {
       setText($('#backupSub'), 'No backed up folders yet');
-      list.appendChild(emptyState('folder', 'No backed up folders', 'Add a folder or disk to start backing it up to MEGA.'));
+      list.classList.remove('xtable');
+      list.replaceChildren(emptyState('folder', 'No backed up folders', 'Add a folder or disk to start backing it up to MEGA.'));
       return;
     }
     const files = folders.reduce((n, f) => n + (Number(f.fileCount) || 0), 0);
     const versions = folders.reduce((n, f) => n + (Number(f.versionCount) || 0), 0);
     setText($('#backupSub'), `${folders.length} backed up item(s) · ${files} file(s) · ${versions} version(s) · double-click to open`);
 
-    folders.forEach((f, i) => {
-      const hasStuff = (Number(f.fileCount) || 0) > 0 || (Number(f.versionCount) || 0) > 0;
-      const row = document.createElement('div');
-      row.className = 'backup-row';
-      row.style.setProperty('--i', i);
-      row.tabIndex = 0;
-      row.setAttribute('role', 'button');
-      row.title = 'Double-click to open';
-      row.setAttribute('aria-label', `${f.localPath} — double-click to open folder`);
-      row.innerHTML = `
-        ${folderIcon(hasStuff)}
-        <div class="folder-info">
-          <div class="folder-path" title="${esc(f.localPath)}">${esc(f.localPath)}</div>
-          <div class="folder-meta">${hasStuff
-          ? `${Number(f.fileCount) || 0} file(s) · ${Number(f.versionCount) || 0} version(s)`
-          : 'Nothing backed up yet'} · ${esc(f.remoteRoot || '/Apps/MegaSyncUnlocked')}</div>
-        </div>
-        <span class="badge ${f.enabled ? 'ok' : ''}">${f.enabled ? 'Active' : 'Paused'}</span>
-        <button class="icon-btn row-menu-btn" data-act="menu" title="Folder actions" aria-haspopup="menu"
-          aria-label="Folder actions"><span class="glyph">${window.ic ? window.ic('more') : '⋯'}</span></button>`;
-      row.querySelector('[data-act="menu"]').addEventListener('click', (e) => {
-        e.stopPropagation();
-        openFolderMenu(e.currentTarget, { folder: f, prefix: '', label: shortName(f.localPath) }, true);
-      });
-      const enter = () => openFolder(f, '', [
+    renderX(list, folders.map((f) => xFolderItem({
+      name: f.localPath, title: f.localPath, fileCount: f.fileCount, modIso: f.lastSnapshotUtc,
+      onOpen: () => openFolder(f, '', [
         { label: 'All backups', prefix: null },
         { label: shortName(f.localPath), prefix: '' }
-      ]);
-      row.addEventListener('dblclick', (e) => { if (!e.target.closest('button')) enter(); });
-      row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); enter(); }
-      });
-      list.appendChild(row);
-    });
+      ]),
+      onMenu: (btn) => openFolderMenu(btn, { folder: f, prefix: '', label: shortName(f.localPath) }, true)
+    })));
   }
 
-  async function openFolder(folder, prefix, crumbs) {
+  async function openFolder(folder, prefix, crumbs, fromHistory) {
+    if (!fromHistory) pushFilesHistory(folder, prefix || '');
     clearSearch({ rerender: false });
     state.files.folder = folder;
     state.files.folderId = folder.id;
@@ -460,46 +591,38 @@
     }
   }
 
-  function renderEntries(rows) {
+  function renderEntries(res) {
     const list = $('#backupList');
     if (!list) return;
-    list.replaceChildren();
-    if (!rows.length) {
-      setText($('#backupSub'), 'No subfolders · files here are still backed up');
-      list.appendChild(emptyState('folder', 'No subfolders here',
-        'Files directly in this folder are backed up. Use a parent folder\'s menu to view versions.'));
+    const rows = Array.isArray(res) ? res : ((res && res.folders) || []);
+    const files = Array.isArray(res) ? [] : ((res && res.files) || []);
+    const fileTotal = Array.isArray(res) ? 0 : (Number(res && res.fileTotal) || files.length);
+    if (!rows.length && !files.length) {
+      setText($('#backupSub'), 'Nothing backed up here yet');
+      list.classList.remove('xtable');
+      list.replaceChildren(emptyState('folder', 'This folder is empty',
+        'No files have been backed up from this folder yet. If a scan is running they will show up shortly.'));
       return;
     }
-    setText($('#backupSub'), `${rows.length} subfolder(s) in ${filesPath(state.files.prefix)} · double-click to open`);
-    rows.forEach((r, i) => {
-      const row = document.createElement('div');
-      row.className = 'backup-row';
-      row.style.setProperty('--i', i);
-      row.tabIndex = 0;
-      row.setAttribute('role', 'button');
-      row.title = 'Double-click to open';
-      row.setAttribute('aria-label', `${r.name} — double-click to open folder`);
-      row.innerHTML = `
-        ${folderIcon(true)}
-        <div class="folder-info">
-          <div class="folder-path" title="${esc(filesPath(r.prefix))}">${esc(r.name)}</div>
-          <div class="folder-meta">${Number(r.fileCount) || 0} file(s) · ${fmtBytes(r.size)}${r.lastSnapshotUtc ? ' · updated ' + esc(relTime(r.lastSnapshotUtc)) : ''}</div>
-        </div>
-        <span class="badge ok">Backed up</span>
-        <button class="icon-btn row-menu-btn" data-act="menu" title="Folder actions" aria-haspopup="menu"
-          aria-label="Folder actions"><span class="glyph">${window.ic ? window.ic('more') : '⋯'}</span></button>`;
-      const target = { folder: state.files.folder, prefix: r.prefix, label: r.name, path: filesPath(r.prefix) };
-      row.querySelector('[data-act="menu"]').addEventListener('click', (e) => {
-        e.stopPropagation();
-        openFolderMenu(e.currentTarget, target, false);
-      });
-      const enter = () => openFolder(target.folder, r.prefix, [...state.files.crumbs, { label: r.name, prefix: r.prefix }]);
-      row.addEventListener('dblclick', (e) => { if (!e.target.closest('button')) enter(); });
-      row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); enter(); }
-      });
-      list.appendChild(row);
-    });
+    setText($('#backupSub'), `${rows.length} folder(s) · ${fileTotal} file(s) in ${filesPath(state.files.prefix)}`);
+
+    const folderItems = rows.map((r) => xFolderItem({
+      name: r.name, title: filesPath(r.prefix), fileCount: r.fileCount, modIso: r.lastSnapshotUtc,
+      onOpen: () => openFolder(state.files.folder, r.prefix, [...state.files.crumbs, { label: r.name, prefix: r.prefix }]),
+      onMenu: (btn) => openFolderMenu(btn, { folder: state.files.folder, prefix: r.prefix, label: r.name, path: filesPath(r.prefix) }, false)
+    }));
+    const fileItems = files.map((f) => xFileItem({
+      name: f.name, title: f.relPath, size: f.size, modIso: f.lastSnapshotUtc,
+      onOpen: () => openVersions({ folder: state.files.folder, prefix: f.prefix || '', fileId: f.fileId, label: f.name, path: f.relPath }, 'versions')
+    }));
+
+    let foot = null;
+    if (fileTotal > files.length) {
+      foot = document.createElement('div');
+      foot.className = 'files-more';
+      foot.textContent = `Showing the first ${files.length} of ${fileTotal} files in this folder.`;
+    }
+    renderX(list, folderItems.concat(fileItems), foot);
   }
 
   /* ------------------------------------------------------------------ search */
@@ -607,62 +730,25 @@
     return parts.length ? parts[parts.length - 1] : String(path || '');
   }
 
-  function fileGlyph() {
-    return `<div class="folder-icon file"><span class="glyph">${window.ic ? window.ic('file') : ''}</span></div>`;
+  function fileGlyph(name) {
+    const icon = window.fileIcon ? window.fileIcon(name) : (window.ic ? window.ic('file') : '');
+    return `<div class="folder-icon file">${icon}</div>`;
   }
 
   function searchRow(item, kind, context) {
-    const row = document.createElement('div');
-    row.className = 'backup-row search-row';
-    const meta = kind === 'folder'
-      ? `${Number(item.fileCount) || 0} file(s)${item.size ? ' · ' + fmtBytes(item.size) : ''}${item.lastSnapshotUtc ? ' · updated ' + esc(relTime(item.lastSnapshotUtc)) : ''}`
-      : `${fmtBytes(item.size)}${item.versionCount ? ' · ' + item.versionCount + ' version(s)' : ''}${item.lastSnapshotUtc ? ' · updated ' + esc(relTime(item.lastSnapshotUtc)) : ''}`;
-    row.innerHTML = `
-      ${kind === 'folder' ? folderIcon(true) : fileGlyph()}
-      <div class="folder-info">
-        <div class="folder-path" title="${esc(item.relPath || item.name || '')}">${esc(item.name || pathName(item.relPath))}</div>
-        <div class="folder-meta">${meta}</div>
-      </div>
-      ${context ? `<span class="search-context" title="In this backed-up folder">${esc(context)}</span>` : ''}
-      ${kind === 'file'
-        ? `<button class="icon-btn row-menu-btn" data-act="versions" title="Version history" aria-label="Version history"><span class="glyph">${window.ic ? window.ic('more') : '⋯'}</span></button>`
-        : ''}`;
-    if (kind === 'folder') {
-      row.tabIndex = 0;
-      row.setAttribute('role', 'button');
-      row.title = 'Double-click to open';
-      row.setAttribute('aria-label', `${item.name || pathName(item.relPath)} — double-click to open folder`);
-      row.addEventListener('dblclick', (e) => {
-        if (e.target.closest('button')) return;
-        goFolderFromSearch(item);
+    // Kept for compatibility: builds a single Explorer-style row for a search hit.
+    const name = item.name || pathName(item.relPath);
+    const it = kind === 'folder'
+      ? xFolderItem({ name, title: item.relPath, sub: context, fileCount: item.fileCount, modIso: item.lastSnapshotUtc, onOpen: () => goFolderFromSearch(item) })
+      : xFileItem({
+        name, title: item.relPath, sub: context, size: item.size, modIso: item.lastSnapshotUtc,
+        onOpen: () => {
+          const folder = (state.status && state.status.folders || []).find(f => f.id === item.folderId);
+          if (!folder) { toast('The backup folder for this file was removed.', 'error'); return; }
+          openVersions({ folder, prefix: item.prefix || '', fileId: item.fileId, label: name, path: item.relPath }, 'versions');
+        }
       });
-      row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goFolderFromSearch(item); }
-      });
-    } else {
-      row.tabIndex = 0;
-      row.setAttribute('role', 'button');
-      row.title = 'Double-click for version history';
-      row.setAttribute('aria-label', `${item.name || pathName(item.relPath)} — double-click for version history`);
-      const open = () => {
-        const folder = (state.status && state.status.folders || []).find(f => f.id === item.folderId);
-        if (!folder) { toast('The backup folder for this file was removed.', 'error'); return; }
-        openVersions({
-          folder,
-          prefix: item.prefix || '',
-          fileId: item.fileId,
-          label: item.name || pathName(item.relPath),
-          path: item.relPath
-        }, 'versions');
-      };
-      const versionsBtn = row.querySelector('[data-act="versions"]');
-      if (versionsBtn) versionsBtn.addEventListener('click', (e) => { e.stopPropagation(); open(); });
-      row.addEventListener('dblclick', (e) => { if (!e.target.closest('button')) open(); });
-      row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
-      });
-    }
-    return row;
+    return it;
   }
 
   function renderSearch(query, res) {
@@ -673,32 +759,14 @@
     const total = folders.length + files.length;
     if (!total) {
       setText($('#backupSub'), `No matches for “${query}”`);
+      list.classList.remove('xtable');
       list.replaceChildren(emptyState('search', 'No matches', `Nothing backed up matches “${query}”. Try a different name or part of a folder path.`));
       return;
     }
     const truncated = !!res.truncated;
     setText($('#backupSub'), `${total} result(s) for “${query}”${truncated ? ' · showing the first 300' : ''} · double-click to open`);
-    list.replaceChildren();
-    let n = 0;
-    const section = (label, count) => {
-      if (!count) return;
-      const head = document.createElement('div');
-      head.className = 'result-head';
-      head.innerHTML = `<span>${esc(label)}</span><span class="result-count">${count}</span>`;
-      list.appendChild(head);
-    };
-    section('Folders', folders.length);
-    folders.forEach((item) => {
-      const row = searchRow(item, 'folder', item.prefix && item.folderPath ? pathName(item.folderPath) : '');
-      row.style.setProperty('--i', Math.min(n++, 14));
-      list.appendChild(row);
-    });
-    section('Files', files.length);
-    files.forEach((item) => {
-      const row = searchRow(item, 'file', item.prefix && item.folderPath ? pathName(item.folderPath) : '');
-      row.style.setProperty('--i', Math.min(n++, 14));
-      list.appendChild(row);
-    });
+    const ctx = (item) => (item.prefix && item.folderPath ? pathName(item.folderPath) : '');
+    renderX(list, folders.map(i => searchRow(i, 'folder', ctx(i))).concat(files.map(i => searchRow(i, 'file', ctx(i)))));
   }
 
   function goFolderFromSearch(item) {
@@ -1052,6 +1120,94 @@
     });
   }
 
+  /* --------------------------------------------------------------- transfers */
+
+  function setupTxTabs() {
+    const tabs = $('#txTabs');
+    if (!tabs) return;
+    setupSlidingTabs(tabs, 'button[data-view]');
+    tabs.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-view]');
+      if (!b) return;
+      state.txView = b.dataset.view;
+      $$('button', tabs).forEach(x => {
+        x.classList.toggle('on', x === b);
+        x.setAttribute('aria-selected', x === b ? 'true' : 'false');
+      });
+      placeGlider(tabs);
+      state.txSig = '';
+      renderTransfers(state.status);
+    });
+  }
+
+  function txPercent(t) {
+    const total = (Number(t.size) || 0) * 2; // History copy + Current copy
+    if (total <= 0) return 0;
+    return clamp(Math.round((Number(t.done) || 0) * 100 / total), 0, 99);
+  }
+
+  function renderTransfers(s) {
+    if (!s) return;
+    const list = $('#txList');
+    if (!list) return;
+    const c = s.settings || {};
+    setText($('#txActive'), String(s.activeTransfers || 0));
+    setText($('#txPending'), String(s.pendingCount || 0));
+    setText($('#txSent'), fmtBytes(c.transferred || 0));
+
+    const all = s.transfers || [];
+    const view = state.txView;
+    const shown = all.filter(t =>
+      view === 'active' ? t.state === 'active'
+        : view === 'done' ? t.state === 'done'
+          : view === 'failed' ? t.state === 'failed' : true);
+    const sig = view + '|' + JSON.stringify(shown.map(t => [t.id, t.state, t.done, t.finishedUtc]));
+    if (state.txSig === sig) return;
+    state.txSig = sig;
+
+    const active = all.filter(t => t.state === 'active').length;
+    setText($('#txSub'), active
+      ? `${active} uploading now · ${all.length - active} recent`
+      : (all.length ? `${all.length} recent transfer(s)` : 'Nothing is uploading right now.'));
+
+    list.replaceChildren();
+    if (!shown.length) {
+      list.appendChild(emptyState('transfer',
+        view === 'failed' ? 'No failed transfers' : 'No transfers yet',
+        view === 'failed' ? 'Uploads that fail will be listed here and retried automatically.'
+          : 'Uploads show up here while files are being backed up to MEGA.'));
+      return;
+    }
+    shown.forEach((t, i) => {
+      const row = document.createElement('div');
+      row.className = 'tx-row ' + t.state;
+      row.style.setProperty('--i', Math.min(i, 14));
+      let meta, icon;
+      if (t.state === 'active') {
+        const pct = txPercent(t);
+        meta = `Uploading${t.size ? ' · ' + pct + '% · ' + fmtBytes(t.size) : ''}`;
+        icon = 'refresh';
+      } else if (t.state === 'failed') {
+        meta = `Failed · ${sanitize(t.error || 'Unknown error')}`;
+        icon = 'warning';
+      } else {
+        meta = `Transfer completed ${relTime(t.finishedUtc)}`;
+        icon = 'check';
+      }
+      const bar = t.state === 'active'
+        ? `<div class="tx-bar"><span style="width:${txPercent(t)}%"></span></div>` : '';
+      row.innerHTML = `
+        <div class="tx-file">${window.fileIcon ? window.fileIcon(t.name || t.path) : ''}</div>
+        <div class="tx-main">
+          <div class="tx-name" title="${esc(t.path || t.name)}">${esc(t.name || pathName(t.path))}</div>
+          <div class="tx-meta">${esc(meta)}</div>
+          ${bar}
+        </div>
+        <div class="tx-state"><span class="glyph">${window.ic ? window.ic(icon) : ''}</span></div>`;
+      list.appendChild(row);
+    });
+  }
+
   /* ---------------------------------------------------------------- settings */
 
   function applySettingsValues(s) {
@@ -1302,7 +1458,7 @@
   async function loadBin() {
     try {
       const r = await post('app.bin');
-      state.bin = { days: r.days ?? 7, files: r.files || [] };
+      state.bin = { days: r.days ?? 7, files: r.files || [], sort: state.bin.sort };
       const dd = $('#binD');
       if (dd) { dd.value = String(state.bin.days); syncSelects(); }
       renderBin();
@@ -1311,25 +1467,68 @@
     }
   }
 
+  function fmtDeleted(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const m = Math.floor((Date.now() - d.getTime()) / 60000);
+    if (m < 1) return 'Just now';
+    if (m < 60) return m + (m === 1 ? ' minute ago' : ' minutes ago');
+    if (m < 1440) { const h = Math.floor(m / 60); return h + (h === 1 ? ' hour ago' : ' hours ago'); }
+    return fmtModified(iso);
+  }
+
+  function binDir(f) {
+    const p = String(f.path || '').replace(/\\/g, '/');
+    const i = p.lastIndexOf('/');
+    if (i > 0) return p.slice(0, i);
+    return f.root ? shortName(f.root) : '';
+  }
+
   function renderBin() {
     const list = $('#binL');
     if (!list) return;
-    const files = state.bin.files;
+    const files = state.bin.files.slice();
+    const head = $('#binHead');
+    if (head) head.hidden = !files.length;
     if (!files.length) {
       list.replaceChildren(emptyState('trash', 'Recycle bin is empty', 'Files deleted from your local folders will show up here.'));
       setText($('#binMsg'), 'No deleted files');
     } else {
       setText($('#binMsg'), `${files.length} deleted file(s)`);
-      list.replaceChildren(...files.map((f, i) => {
+      const { key, dir } = state.bin.sort;
+      const nameOf = (f) => f.name || pathName(f.path);
+      files.sort((a, b) => {
+        let r = 0;
+        if (key === 'del') r = (new Date(a.at || 0)) - (new Date(b.at || 0));
+        else if (key === 'size') r = (Number(a.size) || 0) - (Number(b.size) || 0);
+        else r = nameOf(a).localeCompare(nameOf(b), undefined, { numeric: true, sensitivity: 'base' });
+        return (r || nameOf(a).localeCompare(nameOf(b))) * dir;
+      });
+      if (head) {
+        head.querySelectorAll('button[data-k]').forEach((b) => {
+          const on = b.dataset.k === key;
+          b.classList.toggle('on', on);
+          b.querySelector('i')?.remove();
+          const i = document.createElement('i');
+          i.innerHTML = on ? (dir > 0 ? '↑' : '↓') : CHEVRON;
+          b.appendChild(i);
+        });
+      }
+      list.replaceChildren(...files.map((f) => {
         const row = document.createElement('label');
-        row.className = 'bin-row';
-        row.style.setProperty('--i', i);
+        row.className = 'xrow brow';
+        const nm = nameOf(f);
+        const sub = binDir(f);
         row.innerHTML = `
-          <input type="checkbox" value="${f.id}">
-          <span class="row-main">
-            <span class="row-title">${esc(sanitize(f.path))}</span>
-            <span class="row-sub">deleted ${esc(fmtDate(f.at))}</span>
-          </span>`;
+          <span class="bin-check"><input type="checkbox" value="${f.id}"></span>
+          <div class="x-icon">${fileGlyph(nm)}</div>
+          <div class="x-name">
+            <span class="x-title" title="${esc(sanitize(f.path))}">${esc(nm)}</span>
+            ${sub ? `<span class="x-sub" title="${esc(sub)}">${esc(sub)}</span>` : ''}
+          </div>
+          <div class="x-mod">${esc(fmtDeleted(f.at))}</div>
+          <div class="x-size">${esc(fmtBytes(f.size))}</div>`;
         row.querySelector('input').addEventListener('change', updateBinBar);
         return row;
       }));
@@ -1338,7 +1537,7 @@
     updateBinBar();
   }
 
-  const binIds = () => $$('#binL input:checked').map(x => Number(x.value));
+  const binIds = () => $$('#binL .brow input:checked').map(x => Number(x.value));
 
   function updateBinBar() {
     const n = binIds().length;
@@ -1667,6 +1866,8 @@
   function placeVisibleGliders() {
     const dash = $('#dashTabs');
     const settings = $('#settingsTabs');
+    const tx = $('#txTabs');
+    if (tx && state.page === 'transfers') placeGlider(tx);
     if (dash && state.page === 'dashboard') placeGlider(dash);
     if (settings && state.page === 'settings') placeGlider(settings);
     moveNavGlider();
@@ -1725,11 +1926,13 @@
     on('#winMax', 'click', () => post('window.maximize').catch(() => { }));
     on('#winClose', 'click', () => post('window.close').catch(() => { }));
 
-    on('#dragRegion', 'mousedown', (e) => {
+    // The whole title bar drags the window (not just the brand area on the left); only the
+    // buttons inside it are excluded so clicking them never starts a drag.
+    on('#titlebar', 'mousedown', (e) => {
       if (e.button !== 0 || e.target.closest('button')) return;
       post('window.drag').catch(() => { });
     });
-    on('#dragRegion', 'dblclick', (e) => {
+    on('#titlebar', 'dblclick', (e) => {
       if (e.target.closest('button')) return;
       post('window.maximize').catch(() => { });
     });
@@ -1740,9 +1943,36 @@
       if ($('#winMax')) $('#winMax').title = state.maximized ? 'Restore' : 'Maximize';
     });
     onEvent('status', applyStatus);
+    onEvent('navigate', async (d) => {
+      if (!d) return;
+      if (d.page) await requestPage(d.page);
+      if (d.action === 'addFolder') addFolderFlow();
+    });
+    on('#btnScanTransfers', 'click', () => post('app.scanNow').then((st) => { applyStatus(st); toast('Scan started', 'success'); }).catch(e => toast(e.message, 'error')));
 
     on('#btnAddFolderTop', 'click', addFolderFlow);
     on('#btnAddFolderFiles', 'click', addFolderFlow);
+    // Side mouse buttons: 4 = back, 5 = forward through the folders visited on the Files page.
+    document.addEventListener('mouseup', (e) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      const modal = $('#versionsModal');
+      if (modal && !modal.hidden) { if (e.button === 3) closeVersions(); return; }
+      closeFolderMenu();
+      filesHistoryGo(e.button === 3 ? -1 : 1);
+    });
+    on('#btnSessionSignIn', 'click', () => requestPage('account'));
+    on('#binHead', 'click', (e) => {
+      const b = e.target.closest('button[data-k]');
+      if (!b) return;
+      const k = b.dataset.k, cur = state.bin.sort;
+      state.bin.sort = cur.key === k ? { key: k, dir: -cur.dir } : { key: k, dir: k === 'name' ? 1 : -1 };
+      renderBin();
+    });
+    on('#binAll', 'change', (e) => {
+      $$('#binL .brow input').forEach(x => { x.checked = e.target.checked; });
+      updateBinBar();
+    });
     on('#filesBack', 'click', () => {
       const fs = state.files;
       if (fs.folderId == null) return;
@@ -1755,7 +1985,7 @@
       if (btn) btn.disabled = true;
       try {
         applyStatus(await post('app.scanNow'));
-        toast('Scan complete', 'success');
+        toast('Scan started', 'success');
       } catch (e) {
         toast(e.message, 'error');
       } finally {
@@ -1767,7 +1997,7 @@
       btn.disabled = true;
       try {
         applyStatus(await post('app.scanNow'));
-        toast('Scan complete', 'success');
+        toast('Scan started', 'success');
       } catch (e) {
         toast(e.message, 'error');
       } finally {
@@ -1852,6 +2082,7 @@
     wire();
     setupTabs();
     setupDashTabs();
+    setupTxTabs();
     setupDropdowns();
     setupVersionModal();
     setupAccountPill();
