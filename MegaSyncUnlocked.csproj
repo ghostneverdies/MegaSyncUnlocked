@@ -10,6 +10,15 @@
     <ApplicationIcon>Frontend\Assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Authors>GHO5T</Authors>
+    <Company>GHO5T</Company>
+    <Product>MegaSyncUnlocked</Product>
+    <Description>Versioned folder backup to MEGA for Windows</Description>
+    <Copyright>Copyright (c) 2026 GHO5T</Copyright>
+    <RepositoryUrl>https://github.com/ghostneverdies/MegaSyncUnlocked</RepositoryUrl>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <ItemGroup>
