@@ -42,6 +42,9 @@
           <button class="nav-item active" data-page="dashboard">
             <span class="glyph">&#xE80F;</span><span>Dashboard</span>
           </button>
+          <button class="nav-item" data-page="transfers">
+            <span class="glyph">&#xEA6A;</span><span>Transfers</span>
+          </button>
           <button class="nav-item" data-page="files">
             <span class="glyph">&#xE8B7;</span><span>Files &amp; versions</span>
           </button>
@@ -87,6 +90,12 @@
             </div>
           </div>
 
+          <div class="banner" id="sessionBanner" hidden>
+            <span class="banner-glyph glyph">&#xE7BA;</span>
+            <span class="banner-text">Your MEGA session ended (you may have signed out on mega.io). Backups are paused until you sign in again.</span>
+            <button class="btn secondary" id="btnSessionSignIn">Sign in</button>
+          </div>
+
           <div class="banner" id="storageBanner" hidden>
             <span class="banner-glyph glyph">&#xE7BA;</span>
             <span class="banner-text" id="storageBannerText">MEGA storage is almost full.</span>
@@ -125,6 +134,64 @@
               </div>
             </div>
             <div class="activity-list dash-list" id="activityList" role="tabpanel"></div>
+          </div>
+        </section>
+
+        <!-- TRANSFERS -->
+        <section class="page" id="page-transfers">
+          <div class="page-head">
+            <div>
+              <p class="eyebrow">Activity</p>
+              <h1>Transfers</h1>
+              <p class="lede">Files uploading to MEGA right now, and what finished recently.</p>
+            </div>
+            <div class="page-actions">
+              <button class="btn secondary" id="btnScanTransfers"><span class="glyph">&#xE72C;</span><span>Scan
+                  now</span></button>
+            </div>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-card">
+              <div class="stat-icon"><span class="glyph">&#xEA6A;</span></div>
+              <div class="stat-body">
+                <div class="stat-label">Uploading now</div>
+                <div class="stat-value" id="txActive">0</div>
+                <div class="stat-meta">Active transfers</div>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon"><span class="glyph">&#xE895;</span></div>
+              <div class="stat-body">
+                <div class="stat-label">Waiting</div>
+                <div class="stat-value" id="txPending">0</div>
+                <div class="stat-meta">Queued or waiting for cooldown</div>
+              </div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon"><span class="glyph">&#xE74E;</span></div>
+              <div class="stat-body">
+                <div class="stat-label">Transferred this session</div>
+                <div class="stat-value" id="txSent">0 B</div>
+                <div class="stat-meta">Uploads to MEGA</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel dash-panel">
+            <div class="panel-head dash-head">
+              <div class="dash-head-text">
+                <h2>Transfers</h2>
+                <p class="panel-sub" id="txSub">Nothing is uploading right now.</p>
+              </div>
+              <div class="tabs compact" id="txTabs" role="tablist" aria-label="Transfer filter">
+                <button class="on" data-view="all" role="tab" aria-selected="true">All</button>
+                <button data-view="active" role="tab" aria-selected="false">Active</button>
+                <button data-view="done" role="tab" aria-selected="false">Completed</button>
+                <button data-view="failed" role="tab" aria-selected="false">Failed</button>
+              </div>
+            </div>
+            <div class="activity-list dash-list" id="txList" role="tabpanel"></div>
           </div>
         </section>
 
@@ -198,6 +265,13 @@
                 <button class="btn danger" id="binP" hidden><span class="glyph">&#xE74D;</span><span>Delete
                     permanently</span></button>
               </div>
+            </div>
+            <div class="bin-head xhead" id="binHead">
+              <label class="bin-check" title="Select all"><input type="checkbox" id="binAll" aria-label="Select all"></label>
+              <span></span>
+              <button type="button" data-k="name">Name</button>
+              <button type="button" data-k="del" class="on">Deleted</button>
+              <button type="button" data-k="size">File size</button>
             </div>
             <div class="bin-list" id="binL"></div>
           </div>
@@ -480,7 +554,9 @@
   </div>
 
   <div class="toast-wrap" id="toastWrap" aria-live="polite"></div>
+  <script src="lockdown.js"></script>
   <script src="icons.js"></script>
+  <script src="filetypes.js"></script>
   <script src="app.js"></script>
 </body>
 
