@@ -23,9 +23,187 @@ public sealed class SyncEngine : IDisposable
     private bool _paused;
     private string? _lastError;
     private DateTime? _lastSyncUtc;
-    private bool _syncing;
+    // Syncing is derived from real work in flight. The old single bool was flipped by several
+    // concurrent workers (and by files the app itself kept re-triggering), so it could stay "on".
+    private int _busy;    // scans / uploads currently running
+    private int _queued;  // uploads waiting for a free slot
+    private int _raisePending;
+    private readonly TransferTracker _transfers = new();
+    private readonly ConcurrentDictionary<string, byte> _inFlight = new();
+    private volatile bool _sessionExpired;
+    private int _sessionHandling;
+
+    /// <summary>
+    /// Called when MEGA says our session is invalid (signed out elsewhere, session revoked...).
+    /// Tries a silent re-login with the stored password; otherwise stops hammering the API with the
+    /// dead session, keeps the queued files pending and tells the UI to ask for a new sign-in.
+    /// </summary>
+    public void OnSessionLost(string? reason = null)
+    {
+        if (Interlocked.Exchange(ref _sessionHandling, 1) == 1) return;
+        try
+        {
+            Logger.Warn("MEGA session lost" + (reason != null ? ": " + reason : ""));
+            var auth = _db.LoadAuth();
+            _mega.ResetClient();
+            if (!string.IsNullOrWhiteSpace(auth.email) && !string.IsNullOrWhiteSpace(auth.password))
+            {
+                try
+                {
+                    var session = _mega.LoginAndGetSession(auth.email!, auth.password!);
+                    _db.SaveAuth(auth.email, auth.password, session);
+                    _db.AddActivity("info", "MEGA session expired; signed in again automatically");
+                    _sessionExpired = false;
+                    return;
+                }
+                catch (Exception ex) { Logger.Warn("Automatic re-login failed: " + ex.Message); _mega.ResetClient(); }
+            }
+            _db.SaveAuth(auth.email, null, null); // forget the dead session so it is not retried forever
+            _sessionExpired = true;
+            _db.AddActivity("warn", "MEGA session ended (signed out on another device?). Sign in again to resume backups.");
+        }
+        catch (Exception ex) { Logger.Error("OnSessionLost failed", ex); _sessionExpired = true; }
+        finally
+        {
+            Interlocked.Exchange(ref _sessionHandling, 0);
+            RaiseStatus();
+        }
+    }
+
+    private bool WaitingForSignIn => _sessionExpired && !_mega.IsLoggedIn;
+
+    private const string CanonicalRemoteRoot = "/Apps/MegaSyncUnlocked";
+    private static readonly System.Text.RegularExpressions.Regex LegacyRemoteRoot =
+        new(@"^/Apps/MegaSync[ _-]?(Vault|Vaunt)/?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    private bool _rootMigrated;
+
+    /// <summary>
+    /// Older builds were called MegaSync Vault, so their backups live in /Apps/MegaSyncVault(t) on MEGA.
+    /// Rename that folder in place (all history keeps working) and point the settings at the new name.
+    /// </summary>
+    private void MigrateRemoteRoot()
+    {
+        if (_rootMigrated || !_mega.IsLoggedIn) return;
+        try
+        {
+            var legacy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (LegacyRemoteRoot.IsMatch(_settings.RemoteRoot ?? "")) legacy.Add(_settings.RemoteRoot!.TrimEnd('/'));
+            foreach (var f in _db.GetFolders())
+                if (LegacyRemoteRoot.IsMatch(f.RemoteRoot ?? "")) legacy.Add(f.RemoteRoot.TrimEnd('/'));
+            if (legacy.Count == 0) { _rootMigrated = true; return; }
+
+            var allDone = true;
+            foreach (var old in legacy)
+            {
+                var res = _mega.RenameRemoteFolder(old, CanonicalRemoteRoot);
+                switch (res)
+                {
+                    case MegaStore.RootRename.Renamed:
+                        _db.AddActivity("info", $"Renamed MEGA folder {old} to {CanonicalRemoteRoot}");
+                        _db.RenameRemoteRoot(old, CanonicalRemoteRoot);
+                        break;
+                    case MegaStore.RootRename.NoSource:
+                        // Nothing was ever uploaded there, so just use the new name from now on.
+                        _db.RenameRemoteRoot(old, CanonicalRemoteRoot);
+                        break;
+                    default:
+                        // The new folder already exists too; do not merge two histories automatically.
+                        Logger.Warn($"Keeping MEGA root {old}: {CanonicalRemoteRoot} already exists");
+                        allDone = false;
+                        break;
+                }
+            }
+            if (LegacyRemoteRoot.IsMatch(_settings.RemoteRoot ?? "") && allDone)
+            {
+                _settings.RemoteRoot = CanonicalRemoteRoot;
+                _db.SaveSettings(_settings);
+                AppConfig.SaveSettings(_settings);
+            }
+            _rootMigrated = true;
+        }
+        catch (Exception ex)
+        {
+            if (MegaStore.IsSessionError(ex)) OnSessionLost(ex.Message);
+            else Logger.Warn("Remote root migration: " + ex.Message);
+        }
+    }
 
     public event Action? StatusChanged;
+    public TransferTracker Transfers => _transfers;
+    private bool IsSyncing => Volatile.Read(ref _busy) > 0 || Volatile.Read(ref _queued) > 0;
+
+    // The app's own profile (state.db, logs, WebView2 cache) must never be backed up. When a whole
+    // disk is backed up, every log line / DB write used to re-trigger an upload of those same
+    // files, which never ended and kept the status on "Syncing" forever.
+    private static readonly string[] SelfDirs = BuildSelfDirs();
+    private static string[] BuildSelfDirs()
+    {
+        var list = new List<string>();
+        void Add(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            try { list.Add(Path.GetFullPath(p).TrimEnd('\\', '/') + Path.DirectorySeparatorChar); } catch { }
+        }
+        Add(AppConfig.DataDir);
+        Add(Path.Combine(Path.GetTempPath(), AppConfig.AppName));
+        return list.ToArray();
+    }
+
+    public static bool IsSelfPath(string fullPath)
+    {
+        try
+        {
+            var f = Path.GetFullPath(fullPath);
+            foreach (var d in SelfDirs)
+                if (f.StartsWith(d, StringComparison.OrdinalIgnoreCase)) return true;
+            return string.Equals(Path.GetFileName(f), "megasyncunlocked_debug.txt", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private void BeginBusy() { Interlocked.Increment(ref _busy); RaiseStatus(); }
+    private void EndBusy()
+    {
+        if (Interlocked.Decrement(ref _busy) < 0) Interlocked.Exchange(ref _busy, 0);
+        // Everything finished without an error: that is the moment we are "in sync".
+        if (!IsSyncing && !WaitingForSignIn)
+        {
+            lock (_statusLock) { if (_lastError == null) _lastSyncUtc = DateTime.UtcNow; }
+        }
+        RaiseStatus();
+    }
+
+    /// <summary>Coalesces bursts of status changes into one event per ~250 ms (always delivers the last one).</summary>
+    private void RaiseStatus()
+    {
+        if (Interlocked.Exchange(ref _raisePending, 1) == 1) return;
+        _ = Task.Delay(250).ContinueWith(_ =>
+        {
+            Interlocked.Exchange(ref _raisePending, 0);
+            try { StatusChanged?.Invoke(); } catch { }
+        });
+    }
+
+    private void EnqueueUpload(Func<Task> work)
+    {
+        Interlocked.Increment(ref _queued);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _uploadSem.WaitAsync(_cts.Token);
+                try { await work(); }
+                finally { _uploadSem.Release(); }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Logger.Error("Queued upload failed", ex); }
+            finally
+            {
+                if (Interlocked.Decrement(ref _queued) < 0) Interlocked.Exchange(ref _queued, 0);
+                RaiseStatus();
+            }
+        });
+    }
 
     public SyncEngine(StateStore db, MegaStore mega, AppSettings settings)
     {
@@ -33,39 +211,46 @@ public sealed class SyncEngine : IDisposable
         _versions = new VersionService(db, mega, settings);
         _uploadSem = new SemaphoreSlim(Math.Max(1, settings.MaxConcurrentUploads));
         _paused = settings.Paused;
+        _transfers.Changed += RaiseStatus;
+        try { _lastSyncUtc = _db.LastSnapshotOverall(); } catch { }
     }
 
     public StatusDto GetStatus()
     {
-        lock (_statusLock)
+        var folders = _db.GetFolders();
+        foreach (var folder in folders)
         {
-            var folders = _db.GetFolders();
-            foreach (var folder in folders)
+            try
             {
-                try
-                {
-                    var counts = _db.FolderCounts(folder.Id);
-                    folder.FileCount = counts.files;
-                    folder.VersionCount = counts.versions;
-                }
-                catch { }
+                var counts = _db.FolderCounts(folder.Id);
+                folder.FileCount = counts.files;
+                folder.VersionCount = counts.versions;
+                folder.LastSnapshotUtc = _db.FolderLastSnapshot(folder.Id);
             }
-            int pending = 0;
-            try { pending = _db.ListAllFiles().Count(f => f.PendingSnapshot || f.State == FileState.Pending || f.State == FileState.Error); } catch { }
-            return new StatusDto
-            {
-                Status = _paused ? SyncStatus.Paused : (_lastError != null ? SyncStatus.Error : (_syncing ? SyncStatus.Syncing : SyncStatus.Idle)),
-                StatusText = _paused ? "Paused" : (_lastError != null ? $"Error: {_lastError}" : (_syncing ? "Syncing..." : "Up to date")),
-                AccountEmail = _mega.Email,
-                SignedIn = _mega.IsLoggedIn,
-                PendingCount = pending,
-                LastSyncUtc = _lastSyncUtc?.ToString("o"),
-                LastError = _lastError,
-                Folders = folders.ToArray(),
-                Settings = _settings,
-                Recent = _db.RecentActivity(60).ToArray()
-            };
+            catch { }
         }
+        int pending = 0;
+        try { pending = _db.CountPending(); } catch { }
+        string? lastError; DateTime? lastSync;
+        lock (_statusLock) { lastError = _lastError; lastSync = _lastSyncUtc; }
+        var syncing = IsSyncing;
+        var expired = WaitingForSignIn;
+        return new StatusDto
+        {
+            Status = expired ? SyncStatus.Error : _paused ? SyncStatus.Paused : (lastError != null ? SyncStatus.Error : (syncing ? SyncStatus.Syncing : SyncStatus.Idle)),
+            StatusText = expired ? "Session expired - sign in again" : _paused ? "Paused" : (lastError != null ? $"Error: {lastError}" : (syncing ? "Syncing..." : "Up to date")),
+            SessionExpired = expired,
+            AccountEmail = _mega.Email,
+            SignedIn = _mega.IsLoggedIn,
+            PendingCount = pending,
+            LastSyncUtc = lastSync?.ToString("o"),
+            LastError = lastError,
+            Folders = folders.ToArray(),
+            Settings = _settings,
+            Recent = _db.RecentActivity(60).ToArray(),
+            Transfers = _transfers.Snapshot(),
+            ActiveTransfers = _transfers.ActiveCount
+        };
     }
 
     public void Start()
@@ -82,7 +267,7 @@ public sealed class SyncEngine : IDisposable
         _db.SaveSettings(_settings);
         _db.AddActivity("info", paused ? "Sync paused" : "Sync resumed");
         Logger.Info(paused ? "Paused" : "Resumed");
-        StatusChanged?.Invoke();
+        RaiseStatus();
     }
 
     public void AddFolder(string localPath)
@@ -100,7 +285,7 @@ public sealed class SyncEngine : IDisposable
         AttachWatcher(folder);
         _db.AddActivity("info", "Added folder", full);
         Logger.Info($"Added backed up folder '{full}'");
-        StatusChanged?.Invoke();
+        RaiseStatus();
         _ = Task.Run(() => InitialScan(folder));
     }
 
@@ -117,15 +302,15 @@ public sealed class SyncEngine : IDisposable
                 _watchers.Remove(w);
             }
         }
-        StatusChanged?.Invoke();
+        RaiseStatus();
     }
 
     public async Task ScanNowAsync()
     {
         Logger.Info("Manual scan requested");
         _db.AddActivity("info", "Manual scan started");
-        lock (_statusLock) { _syncing = true; _lastError = null; }
-        StatusChanged?.Invoke();
+        BeginBusy();
+        lock (_statusLock) _lastError = null;
         try
         {
             foreach (var folder in _db.GetFolders().Where(f => f.Enabled).ToList())
@@ -144,8 +329,7 @@ public sealed class SyncEngine : IDisposable
         }
         finally
         {
-            lock (_statusLock) { _syncing = false; }
-            StatusChanged?.Invoke();
+            EndBusy();
         }
     }
 
@@ -155,8 +339,8 @@ public sealed class SyncEngine : IDisposable
             ?? throw new InvalidOperationException("Folder not found.");
         Logger.Info($"Folder scan requested '{folder.LocalPath}'");
         _db.AddActivity("info", "Folder scan started", folder.LocalPath);
-        lock (_statusLock) { _syncing = true; _lastError = null; }
-        StatusChanged?.Invoke();
+        BeginBusy();
+        lock (_statusLock) _lastError = null;
         try
         {
             await Task.Run(() => InitialScan(folder));
@@ -172,8 +356,7 @@ public sealed class SyncEngine : IDisposable
         }
         finally
         {
-            lock (_statusLock) _syncing = false;
-            StatusChanged?.Invoke();
+            EndBusy();
         }
     }
 
@@ -230,15 +413,10 @@ public sealed class SyncEngine : IDisposable
 
     private void DebounceFire(WatchedFolder folder, string fullPath, string rel, string key)
     {
-        _ = Task.Run(async () =>
+        EnqueueUpload(async () =>
         {
-            try
-            {
-                await _uploadSem.WaitAsync(_cts.Token);
-                try { await ProcessFileAsync(folder, fullPath, rel, "change", false); }
-                finally { _uploadSem.Release(); }
-            }
-            catch (Exception ex) { Logger.Error($"DebounceFire failed '{rel}'", ex); lock (_statusLock) _lastError = ex.Message; StatusChanged?.Invoke(); }
+            try { await ProcessFileAsync(folder, fullPath, rel, "change", false); }
+            catch (Exception ex) { Logger.Error($"DebounceFire failed '{rel}'", ex); lock (_statusLock) _lastError = ex.Message; RaiseStatus(); }
         });
     }
 
@@ -250,6 +428,7 @@ public sealed class SyncEngine : IDisposable
             var full = Path.GetFullPath(fullPath);
             var root = Path.GetFullPath(folder.LocalPath).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return false;
+            if (IsSelfPath(full)) return false;
             rel = full.Substring(root.Length).Replace('/', Path.DirectorySeparatorChar);
             return !string.IsNullOrWhiteSpace(rel);
         }
@@ -328,7 +507,7 @@ public sealed class SyncEngine : IDisposable
             _db.UpsertFile(rec);
             _db.AddActivity("info", "Change detected; waiting for snapshot cooldown", rel);
             Logger.Info($"Pending (cooldown) '{rel}' next={rec.NextSnapshotAllowedUtc:o}");
-            StatusChanged?.Invoke();
+            RaiseStatus();
             return;
         }
 
@@ -337,8 +516,14 @@ public sealed class SyncEngine : IDisposable
 
     private async Task DoSnapshotAsync(WatchedFolder folder, FileRecord rec, string fullPath, string reason)
     {
-        lock (_statusLock) { _syncing = true; _lastError = null; }
-        StatusChanged?.Invoke();
+        // A manual scan and the initial scan can both queue the same file; only upload it once.
+        if (WaitingForSignIn) return; // stays pending until the user signs in again
+        if (_mega.IsLoggedIn) _sessionExpired = false;
+        var flightKey = folder.Id + "|" + rec.RelPath.ToLowerInvariant();
+        if (!_inFlight.TryAdd(flightKey, 0)) return;
+        BeginBusy();
+        lock (_statusLock) _lastError = null;
+        long txId = 0;
         try
         {
             if (!_mega.IsLoggedIn)
@@ -361,12 +546,33 @@ public sealed class SyncEngine : IDisposable
                 }
             }
 
-            await Task.Run(() => _versions.CreateSnapshot(folder, rec, fullPath, reason));
+            long len = 0;
+            try { len = new FileInfo(fullPath).Length; } catch { }
+            txId = _transfers.Begin(rec.RelPath, len);
+            var id = txId;
+
+            await Task.Run(() =>
+            {
+                MegaStore.ProgressSink = n => _transfers.AddBytes(id, n);
+                try { _versions.CreateSnapshot(folder, rec, fullPath, reason); }
+                finally { MegaStore.ProgressSink = null; }
+            });
+            _transfers.Complete(txId);
             lock (_statusLock) { _lastSyncUtc = DateTime.UtcNow; _lastError = null; }
         }
         catch (Exception ex)
         {
+            if (MegaStore.IsSessionError(ex))
+            {
+                if (txId != 0) _transfers.Fail(txId, "Session expired");
+                rec.State = FileState.Pending;
+                rec.PendingSnapshot = true;
+                _db.UpsertFile(rec);
+                OnSessionLost(ex.Message);
+                return;
+            }
             Logger.Error($"Snapshot failed '{rec.RelPath}'", ex);
+            if (txId != 0) _transfers.Fail(txId, ex.Message);
             rec.State = FileState.Error;
             rec.PendingSnapshot = true;
             _db.UpsertFile(rec);
@@ -375,8 +581,8 @@ public sealed class SyncEngine : IDisposable
         }
         finally
         {
-            lock (_statusLock) _syncing = false;
-            StatusChanged?.Invoke();
+            _inFlight.TryRemove(flightKey, out _);
+            EndBusy();
         }
     }
 
@@ -418,8 +624,14 @@ public sealed class SyncEngine : IDisposable
             try
             {
                 await Task.Delay(15000, _cts.Token);
-                if (_paused) continue;
-                try { _mega.RefreshQuota(); _versions.PurgeExpired(); } catch (Exception ex) { Logger.Warn("Quota/recycle maintenance: " + ex.Message); }
+                if (_paused || WaitingForSignIn) continue;
+                MigrateRemoteRoot();
+                try { _mega.RefreshQuota(); _versions.PurgeExpired(); }
+                catch (Exception ex)
+                {
+                    if (MegaStore.IsSessionError(ex)) { OnSessionLost(ex.Message); continue; }
+                    Logger.Warn("Quota/recycle maintenance: " + ex.Message);
+                }
                 await ProcessPendingDueAsync(force: false);
                 foreach (var file in _db.ListAllFiles().Where(f => f.State != FileState.Ignored).Take(20))
                 {
@@ -427,7 +639,7 @@ public sealed class SyncEngine : IDisposable
                 }
             }
             catch (TaskCanceledException) { break; }
-            catch (Exception ex) { Logger.Error("Loop error", ex); lock (_statusLock) _lastError = ex.Message; StatusChanged?.Invoke(); }
+            catch (Exception ex) { Logger.Error("Loop error", ex); lock (_statusLock) _lastError = ex.Message; RaiseStatus(); }
         }
     }
 
@@ -440,6 +652,13 @@ public sealed class SyncEngine : IDisposable
             var folder = _db.GetFolders().FirstOrDefault(f => f.Id == file.FolderId);
             if (folder == null || !folder.Enabled) continue;
             var full = Path.Combine(folder.LocalPath, file.RelPath);
+            if (IsSelfPath(full))
+            {
+                // Leftover from older versions that backed up their own logs/database.
+                file.State = FileState.Ignored; file.PendingSnapshot = false;
+                _db.UpsertFile(file);
+                continue;
+            }
             if (!File.Exists(full)) { _db.MarkDeleted(file.Id); continue; }
             await _uploadSem.WaitAsync(_cts.Token);
             try { await DoSnapshotAsync(folder, file, full, "change"); }
@@ -452,6 +671,7 @@ public sealed class SyncEngine : IDisposable
         if (!Directory.Exists(folder.LocalPath)) return;
         Logger.Info($"Initial scan '{folder.LocalPath}'");
         _db.AddActivity("info", "Scanning folder", folder.LocalPath);
+        BeginBusy();
         try
         {
             foreach (var path in Directory.EnumerateFiles(folder.LocalPath, "*", SearchOption.AllDirectories))
@@ -470,11 +690,12 @@ public sealed class SyncEngine : IDisposable
                     }
                     if (rec.LastSnapshotHash == null || rec.PendingSnapshot || rec.State == FileState.DeletedLocal)
                     {
-                        _ = Task.Run(async () => { await _uploadSem.WaitAsync(_cts.Token); try { await ProcessFileAsync(folder, path, rel, rec.LastSnapshotHash == null ? "initial" : "change", false); } finally { _uploadSem.Release(); } });
+                        var reasonNow = rec.LastSnapshotHash == null ? "initial" : "change";
+                        EnqueueUpload(() => ProcessFileAsync(folder, path, rel, reasonNow, false));
                     }
                     else if (fi.LastWriteTimeUtc.Ticks != rec.LastWriteUtcTicks || fi.Length != rec.Size)
                     {
-                        _ = Task.Run(async () => { await _uploadSem.WaitAsync(_cts.Token); try { await ProcessFileAsync(folder, path, rel, "change", false); } finally { _uploadSem.Release(); } });
+                        EnqueueUpload(() => ProcessFileAsync(folder, path, rel, "change", false));
                     }
                 }
                 catch (Exception ex) { Logger.Warn($"Scan file error '{rel}': {ex.Message}"); }
@@ -492,6 +713,7 @@ public sealed class SyncEngine : IDisposable
             }
         }
         catch (Exception ex) { Logger.Error("Scan failed", ex); }
+        finally { EndBusy(); }
     }
 
     public async Task SnapshotNowAsync(long fileId)
