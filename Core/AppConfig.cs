@@ -116,6 +116,17 @@ public static class AppConfig
         }
     }
 
+    /// <summary>True when a Run entry for this app exists (for example one created by the installer).</summary>
+    public static bool IsStartupRegistered()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: false);
+            return key?.GetValue(AppName) != null;
+        }
+        catch { return false; }
+    }
+
     public static void ApplyStartupSetting(bool enable)
     {
         try
