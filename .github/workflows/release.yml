@@ -1,10 +1,16 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build, for example 1.0.0
+        required: true
+        default: "1.0.0"
+      publish:
+        description: Publish a GitHub release with the built files
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -25,11 +31,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $version = "${{ github.ref_name }}".TrimStart("v")
-          } else {
-            $version = ([xml](Get-Content MegaSyncUnlocked.csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
-          }
+          $version = "${{ inputs.version }}".Trim().TrimStart("v")
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Version '$version' is not in the form 1.2.3" }
           "value=$version" >> $env:GITHUB_OUTPUT
 
@@ -86,9 +88,11 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub release
-        if: github.ref_type == 'tag'
+        if: inputs.publish
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.version.outputs.value }}
+          target_commitish: ${{ github.sha }}
           name: MegaSyncUnlocked ${{ steps.version.outputs.value }}
           generate_release_notes: true
           fail_on_unmatched_files: true
