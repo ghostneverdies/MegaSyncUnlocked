@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $version = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $version = ([xml](Get-Content MegaSyncUnlocked.csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Version '$version' is not in the form 1.2.3" }
+          "value=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Publish (framework-dependent, win-x64)
+        shell: pwsh
+        run: >
+          dotnet publish MegaSyncUnlocked.csproj
+          -c Release
+          -r win-x64
+          --self-contained false
+          -p:Version=${{ steps.version.outputs.value }}
+          -p:AssemblyVersion=${{ steps.version.outputs.value }}.0
+          -p:FileVersion=${{ steps.version.outputs.value }}.0
+          -p:DebugType=None
+          -p:DebugSymbols=false
+          -o artifacts/publish
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = "artifacts/portable/MegaSyncUnlocked"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Path "artifacts/publish/*" -Destination $stage -Recurse
+          Remove-Item "$stage/install.mutex" -ErrorAction SilentlyContinue
+          Compress-Archive -Path $stage -DestinationPath "dist/MegaSyncUnlocked-Portable.zip" -Force
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found" }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "/DAppVersion=${{ steps.version.outputs.value }}" "/DPublishDir=$PWD\artifacts\publish" packaging\MegaSyncUnlocked.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/MegaSyncUnlocked-Setup.exe, dist/MegaSyncUnlocked-Portable.zip |
+            ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
+            Set-Content dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MegaSyncUnlocked-${{ steps.version.outputs.value }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MegaSyncUnlocked ${{ steps.version.outputs.value }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/MegaSyncUnlocked-Setup.exe
+            dist/MegaSyncUnlocked-Portable.zip
+            dist/SHA256SUMS.txt
