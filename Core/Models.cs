@@ -16,6 +16,7 @@ public sealed class WatchedFolder
     public string Mode { get; set; } = "backup";
     public int FileCount { get; set; }
     public int VersionCount { get; set; }
+    public string? LastSnapshotUtc { get; set; }
 }
 
 public sealed class FileRecord
@@ -96,12 +97,15 @@ public sealed class StatusDto
     public string StatusText { get; set; } = "Idle";
     public string? AccountEmail { get; set; }
     public bool SignedIn { get; set; }
+    public bool SessionExpired { get; set; }
     public int PendingCount { get; set; }
     public string? LastSyncUtc { get; set; }
     public string? LastError { get; set; }
     public WatchedFolder[] Folders { get; set; } = Array.Empty<WatchedFolder>();
     public AppSettings Settings { get; set; } = new();
     public ActivityItem[] Recent { get; set; } = Array.Empty<ActivityItem>();
+    public TransferItem[] Transfers { get; set; } = Array.Empty<TransferItem>();
+    public int ActiveTransfers { get; set; }
 }
 
 public sealed class ActivityItem
