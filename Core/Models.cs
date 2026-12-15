@@ -47,7 +47,7 @@ public sealed class VersionRecord
     public long Size { get; set; }
     public string RemoteNodeId { get; set; } = "";
     public string RemotePath { get; set; } = "";
-    public string Reason { get; set; } = "change"; // initial|change|daily|restore|manual
+    public string Reason { get; set; } = "change";
     public bool IsDailyCheckpoint { get; set; }
 }
 

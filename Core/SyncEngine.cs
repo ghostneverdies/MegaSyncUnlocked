@@ -23,21 +23,14 @@ public sealed class SyncEngine : IDisposable
     private bool _paused;
     private string? _lastError;
     private DateTime? _lastSyncUtc;
-    // Syncing is derived from real work in flight. The old single bool was flipped by several
-    // concurrent workers (and by files the app itself kept re-triggering), so it could stay "on".
-    private int _busy;    // scans / uploads currently running
-    private int _queued;  // uploads waiting for a free slot
+    private int _busy;
+    private int _queued;
     private int _raisePending;
     private readonly TransferTracker _transfers = new();
     private readonly ConcurrentDictionary<string, byte> _inFlight = new();
     private volatile bool _sessionExpired;
     private int _sessionHandling;
 
-    /// <summary>
-    /// Called when MEGA says our session is invalid (signed out elsewhere, session revoked...).
-    /// Tries a silent re-login with the stored password; otherwise stops hammering the API with the
-    /// dead session, keeps the queued files pending and tells the UI to ask for a new sign-in.
-    /// </summary>
     public void OnSessionLost(string? reason = null)
     {
         if (Interlocked.Exchange(ref _sessionHandling, 1) == 1) return;
@@ -58,7 +51,7 @@ public sealed class SyncEngine : IDisposable
                 }
                 catch (Exception ex) { Logger.Warn("Automatic re-login failed: " + ex.Message); _mega.ResetClient(); }
             }
-            _db.SaveAuth(auth.email, null, null); // forget the dead session so it is not retried forever
+            _db.SaveAuth(auth.email, null, null);
             _sessionExpired = true;
             _db.AddActivity("warn", "MEGA session ended (signed out on another device?). Sign in again to resume backups.");
         }
@@ -77,10 +70,6 @@ public sealed class SyncEngine : IDisposable
         new(@"^/Apps/MegaSync[ _-]?(Vault|Vaunt)/?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     private bool _rootMigrated;
 
-    /// <summary>
-    /// Older builds were called MegaSync Vault, so their backups live in /Apps/MegaSyncVault(t) on MEGA.
-    /// Rename that folder in place (all history keeps working) and point the settings at the new name.
-    /// </summary>
     private void MigrateRemoteRoot()
     {
         if (_rootMigrated || !_mega.IsLoggedIn) return;
@@ -103,11 +92,9 @@ public sealed class SyncEngine : IDisposable
                         _db.RenameRemoteRoot(old, CanonicalRemoteRoot);
                         break;
                     case MegaStore.RootRename.NoSource:
-                        // Nothing was ever uploaded there, so just use the new name from now on.
                         _db.RenameRemoteRoot(old, CanonicalRemoteRoot);
                         break;
                     default:
-                        // The new folder already exists too; do not merge two histories automatically.
                         Logger.Warn($"Keeping MEGA root {old}: {CanonicalRemoteRoot} already exists");
                         allDone = false;
                         break;
@@ -132,9 +119,6 @@ public sealed class SyncEngine : IDisposable
     public TransferTracker Transfers => _transfers;
     private bool IsSyncing => Volatile.Read(ref _busy) > 0 || Volatile.Read(ref _queued) > 0;
 
-    // The app's own profile (state.db, logs, WebView2 cache) must never be backed up. When a whole
-    // disk is backed up, every log line / DB write used to re-trigger an upload of those same
-    // files, which never ended and kept the status on "Syncing" forever.
     private static readonly string[] SelfDirs = BuildSelfDirs();
     private static string[] BuildSelfDirs()
     {
@@ -165,7 +149,6 @@ public sealed class SyncEngine : IDisposable
     private void EndBusy()
     {
         if (Interlocked.Decrement(ref _busy) < 0) Interlocked.Exchange(ref _busy, 0);
-        // Everything finished without an error: that is the moment we are "in sync".
         if (!IsSyncing && !WaitingForSignIn)
         {
             lock (_statusLock) { if (_lastError == null) _lastSyncUtc = DateTime.UtcNow; }
@@ -173,7 +156,6 @@ public sealed class SyncEngine : IDisposable
         RaiseStatus();
     }
 
-    /// <summary>Coalesces bursts of status changes into one event per ~250 ms (always delivers the last one).</summary>
     private void RaiseStatus()
     {
         if (Interlocked.Exchange(ref _raisePending, 1) == 1) return;
@@ -517,8 +499,7 @@ public sealed class SyncEngine : IDisposable
 
     private async Task DoSnapshotAsync(WatchedFolder folder, FileRecord rec, string fullPath, string reason)
     {
-        // A manual scan and the initial scan can both queue the same file; only upload it once.
-        if (WaitingForSignIn) return; // stays pending until the user signs in again
+        if (WaitingForSignIn) return;
         if (_mega.IsLoggedIn) _sessionExpired = false;
         var flightKey = folder.Id + "|" + rec.RelPath.ToLowerInvariant();
         if (!_inFlight.TryAdd(flightKey, 0)) return;
@@ -655,7 +636,6 @@ public sealed class SyncEngine : IDisposable
             var full = Path.Combine(folder.LocalPath, file.RelPath);
             if (IsSelfPath(full))
             {
-                // Leftover from older versions that backed up their own logs/database.
                 file.State = FileState.Ignored; file.PendingSnapshot = false;
                 _db.UpsertFile(file);
                 continue;

@@ -1,13 +1,3 @@
-; Inno Setup script for MegaSyncUnlocked.
-;
-; Normally built by .github/workflows/release.yml. To build by hand:
-;   dotnet publish -c Release -r win-x64 --self-contained false -o artifacts\publish
-;   iscc /DAppVersion=1.0.0 /DPublishDir=%CD%\artifacts\publish packaging\MegaSyncUnlocked.iss
-;
-; The installer writes install.mutex into the install directory. UpdateService uses
-; that file to tell an installed copy (update in place) from a portable copy
-; (download the release ZIP and replace its own files). Portable ZIPs must not contain install.mutex.
-
 #define AppName "MegaSyncUnlocked"
 #define AppExe "MegaSyncUnlocked.exe"
 #define AppPublisher "GHO5T"
@@ -36,7 +26,6 @@ DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 OutputDir=..\dist
-; Fixed file name so releases/latest/download/MegaSyncUnlocked-Setup.exe always works.
 OutputBaseFilename=MegaSyncUnlocked-Setup
 SetupIconFile=..\Frontend\Assets\app.ico
 UninstallDisplayIcon={app}\{#AppExe}
@@ -66,8 +55,6 @@ Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Registry]
-; Added on a fresh install, and on interactive upgrades. Silent upgrades (the in-app updater)
-; leave the entry alone so a user who turned startup off in Settings is not overridden.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExe}"""; Flags: uninsdeletevalue; Tasks: startup; Check: ShouldSetStartup
 
 [Run]

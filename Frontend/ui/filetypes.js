@@ -1,4 +1,3 @@
-// File-type icons: a coloured page with a category glyph and the extension as a label.
 (() => {
   const C = {
     pdf: '#e5393d', word: '#2b6fd6', excel: '#1f9d55', ppt: '#e2692c', image: '#8e5bd9', video: '#d94f8c',

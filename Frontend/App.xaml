@@ -33,7 +33,12 @@
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="ContextMenu">
-                            <Border Padding="4" Background="{StaticResource TrayMenuBg}" BorderBrush="{StaticResource TrayMenuBorder}" BorderThickness="1" CornerRadius="8">
+                            <Border
+                                Padding="4"
+                                Background="{StaticResource TrayMenuBg}"
+                                BorderBrush="{StaticResource TrayMenuBorder}"
+                                BorderThickness="1"
+                                CornerRadius="8">
                                 <StackPanel IsItemsHost="True" />
                             </Border>
                         </ControlTemplate>
@@ -49,14 +54,26 @@
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="MenuItem">
-                            <Border x:Name="Bd" Background="Transparent" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <Border
+                                x:Name="Bd"
+                                Padding="{TemplateBinding Padding}"
+                                Background="Transparent"
+                                CornerRadius="6">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="24" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <ContentPresenter Grid.Column="0" ContentSource="Icon" VerticalAlignment="Center" HorizontalAlignment="Center" />
-                                    <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center" Margin="6,0,0,0" />
+                                    <ContentPresenter
+                                        Grid.Column="0"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        ContentSource="Icon" />
+                                    <ContentPresenter
+                                        Grid.Column="1"
+                                        Margin="6,0,0,0"
+                                        VerticalAlignment="Center"
+                                        ContentSource="Header" />
                                 </Grid>
                             </Border>
                             <ControlTemplate.Triggers>

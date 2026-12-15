@@ -47,8 +47,6 @@ public partial class App : Application
             _db = new StateStore(AppConfig.DbPath);
             var dbSettings = _db.LoadSettings();
             if (dbSettings != null) _settings = dbSettings;
-            // The installer registers the app for startup. Reflect that in the setting, otherwise the
-            // next settings save would remove the entry again.
             if (!_settings.StartWithWindows && AppConfig.IsStartupRegistered())
             {
                 _settings.StartWithWindows = true;
@@ -164,7 +162,6 @@ public partial class App : Application
             }
             if (_trayStatusText != null) _trayStatusText.Text = text;
 
-            // A single app icon is used for every state; the status is shown with a WPF-UI glyph badge.
             _tray.ToolTipText = $"MegaSyncUnlocked - {status.StatusText}";
         }
         catch (Exception ex)
@@ -261,10 +258,6 @@ public partial class App : Application
         };
     }
 
-    /// <summary>
-    /// Checks at startup and then every 12 hours. The successful check time is persisted in settings,
-    /// so closing the app does not reset the interval and an overdue check runs on the next launch.
-    /// </summary>
     private void StartUpdateChecks()
     {
         _updateTimer?.Stop();

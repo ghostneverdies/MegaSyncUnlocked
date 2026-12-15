@@ -31,9 +31,8 @@ public sealed class BridgeService
         var core = _web.CoreWebView2;
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = false;
-        // Behave like a native app window, not a browser.
         core.Settings.AreDevToolsEnabled = false;
-        core.Settings.AreBrowserAcceleratorKeysEnabled = false; // F5, Ctrl+R, F12, Ctrl+Shift+I, Ctrl+P, Alt+Left ...
+        core.Settings.AreBrowserAcceleratorKeysEnabled = false;
         core.Settings.IsZoomControlEnabled = false;
         core.Settings.IsPinchZoomEnabled = false;
         core.Settings.IsSwipeNavigationEnabled = false;
@@ -47,7 +46,6 @@ public sealed class BridgeService
         Directory.CreateDirectory(uiDir);
         core.SetVirtualHostNameToFolderMapping("app.local", uiDir, CoreWebView2HostResourceAccessKind.Allow);
         core.WebMessageReceived += Core_WebMessageReceived;
-        // WebView2 can stay black until its host window is re-composed; nudge the layout once content is ready.
         core.NavigationCompleted += (_, _) => _web.Dispatcher.BeginInvoke(new Action(() =>
         {
             var w = _web.ActualWidth;
@@ -92,7 +90,6 @@ public sealed class BridgeService
             }
             else
             {
-                // no id = fire-and-forget command; optionally still ack
             }
         }
         catch (Exception ex)

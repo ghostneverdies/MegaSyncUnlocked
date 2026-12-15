@@ -49,10 +49,6 @@ public partial class TrayPopupWindow : Window
         }
     }
 
-    /// <summary>
-    /// Initializes the popup's WebView2 while it is parked off-screen. The window is hidden again
-    /// as soon as the page is live, so the first real tray click paints immediately.
-    /// </summary>
     public async Task WarmUpAsync()
     {
         if (_ready) { await _initialized.Task; return; }
@@ -95,7 +91,6 @@ public partial class TrayPopupWindow : Window
         _bridge?.SendEvent("status", PopupStatus());
     }
 
-    // The tray surface never receives the account address; it is only shown in the main window.
     private StatusDto PopupStatus()
     {
         var status = _engine.GetStatus();

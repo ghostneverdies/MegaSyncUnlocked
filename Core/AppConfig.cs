@@ -7,8 +7,6 @@ namespace MegaSyncUnlocked.Core;
 
 public static class AppConfig
 {
-    // The pre-rebrand profile folder. Local settings, the backup index and the MEGA
-    // session live here, so the first run of the renamed app copies them across once.
     private const string LegacyAppName = "MegaSyncVault";
     private static bool _migrationTried;
 
@@ -19,8 +17,6 @@ public static class AppConfig
     public static string LogPath => Path.Combine(LogDir, "app.log");
     public static string SettingsPath => Path.Combine(DataDir, "settings.json");
     public static string UiDir => Path.Combine(AppContext.BaseDirectory, "ui");
-    // WebView2 keeps profiles, caches and crash dumps here. %TEMP% is always writable even when
-    // the app itself lives under Program Files and must not request elevated permissions.
     public static string WebView2Dir => Path.Combine(Path.GetTempPath(), AppName, "WebView2");
 
     public static void EnsureDirs()
@@ -41,11 +37,8 @@ public static class AppConfig
             var legacyDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), LegacyAppName);
             var legacyDb = Path.Combine(legacyDir, "state.db");
-            // Only run when there is real legacy data and no index in the new profile yet.
             if (!File.Exists(legacyDb) || File.Exists(DbPath)) return;
 
-            // Legacy WebView2 caches lived in the profile folder; they are disposable and can be
-            // hundreds of MB, so the migration carries settings/index/logs but never that cache.
             static bool Skip(string relative)
             {
                 var first = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
@@ -70,7 +63,6 @@ public static class AppConfig
         }
         catch
         {
-            // Best effort: a partial or locked legacy profile must never block startup.
         }
     }
 
@@ -95,8 +87,6 @@ public static class AppConfig
         try { ApplyStartupSetting(settings.StartWithWindows); } catch (Exception ex) { Logger.Warn("Failed to apply startup setting: " + ex.Message); }
     }
 
-    // Windows starts the old build with the old Run value. Carry that intent over to the
-    // renamed executable so users who launched at login keep doing so after the rebrand.
     private static void MigrateStartupEntry()
     {
         try
@@ -112,11 +102,9 @@ public static class AppConfig
         }
         catch
         {
-            // Registry access can be denied; a stale Run value must never block startup.
         }
     }
 
-    /// <summary>True when a Run entry for this app exists (for example one created by the installer).</summary>
     public static bool IsStartupRegistered()
     {
         try

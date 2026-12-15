@@ -12,17 +12,12 @@ public sealed class TransferItem
     public string Path { get; set; } = "";
     public long Size { get; set; }
     public long Done { get; set; }
-    /// <summary>active | done | failed</summary>
     public string State { get; set; } = "active";
     public string? Error { get; set; }
     public string StartedUtc { get; set; } = "";
     public string? FinishedUtc { get; set; }
 }
 
-/// <summary>
-/// Thread-safe list of in-flight and recently finished uploads. It feeds the Transfers page,
-/// the tray popup and the real "Syncing" state (syncing == something is actually in flight).
-/// </summary>
 public sealed class TransferTracker
 {
     private const int MaxFinished = 120;
@@ -55,7 +50,6 @@ public sealed class TransferTracker
         return id;
     }
 
-    /// <summary>Each snapshot uploads the file twice (History + Current), so Done can reach 2x Size.</summary>
     public void AddBytes(long id, long bytes)
     {
         lock (_l)
@@ -99,8 +93,15 @@ public sealed class TransferTracker
                 .Take(100)
                 .Select(i => new TransferItem
                 {
-                    Id = i.Id, Name = i.Name, Path = i.Path, Size = i.Size, Done = i.Done,
-                    State = i.State, Error = i.Error, StartedUtc = i.StartedUtc, FinishedUtc = i.FinishedUtc
+                    Id = i.Id,
+                    Name = i.Name,
+                    Path = i.Path,
+                    Size = i.Size,
+                    Done = i.Done,
+                    State = i.State,
+                    Error = i.Error,
+                    StartedUtc = i.StartedUtc,
+                    FinishedUtc = i.FinishedUtc
                 })
                 .ToArray();
         }

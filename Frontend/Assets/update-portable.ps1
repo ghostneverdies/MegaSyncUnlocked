@@ -14,7 +14,6 @@ function Write-UpdateLog([string]$Message) {
 
 Write-UpdateLog "Portable update started (pid $ProcessId)."
 
-# Wait for the running app to release its EXE/DLL locks, then give WebView2 a moment to exit.
 $deadline = (Get-Date).AddMinutes(3)
 while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 400

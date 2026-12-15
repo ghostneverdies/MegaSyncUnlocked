@@ -3,10 +3,6 @@ using System.Runtime.InteropServices;
 
 namespace MegaSyncUnlocked.Frontend;
 
-/// <summary>
-/// Captures hardware back/forward buttons while a chosen window is foreground. WebView2 does not
-/// reliably forward XBUTTON events to the DOM, so the WPF host turns them into bridge events.
-/// </summary>
 internal sealed class MouseXButtonHook : IDisposable
 {
     private const int WH_MOUSE_LL = 14;
@@ -64,7 +60,7 @@ internal sealed class MouseXButtonHook : IDisposable
                 if ((button == XBUTTON1 || button == XBUTTON2) && _isTarget(GetForegroundWindow()))
                 {
                     if (msg == WM_XBUTTONDOWN) _onXButton(button == XBUTTON1 ? -1 : 1);
-                    return new IntPtr(1); // consume so WebView2 does not also navigate
+                    return new IntPtr(1);
                 }
             }
         }

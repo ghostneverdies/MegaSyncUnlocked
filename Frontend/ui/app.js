@@ -37,7 +37,6 @@
     binTimer: 0
   };
 
-  /* -------------------------------------------------------------- diagnostics */
 
   function diag(message) {
     try { if (host) host.postMessage({ type: 'app.log', message: String(message).slice(0, 600) }); } catch { }
@@ -45,7 +44,6 @@
   window.addEventListener('error', (e) => diag(`UI error: ${e.message} (${e.filename}:${e.lineno}:${e.colno})`));
   window.addEventListener('unhandledrejection', (e) => diag(`UI unhandled: ${(e.reason && e.reason.message) || e.reason}`));
 
-  /* ------------------------------------------------------------------ bridge */
 
   function post(type, payload = {}) {
     if (!host) return Promise.reject(new Error('WebView2 host not available'));
@@ -75,7 +73,6 @@
     });
   }
 
-  /* -------------------------------------------------------------- formatting */
 
   const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
 
@@ -118,8 +115,6 @@
     return /^[^\s@\\/]+@[^\s@\\/]+\.[^\s@\\/]+$/.test(String(s || '').trim());
   }
 
-  // Never let a full account address reach the UI. Keep a hint of the local part
-  // and the domain so the user can still tell which account is signed in.
   function maskEmail(value) {
     const raw = String(value || '').trim();
     if (!raw) return '';
@@ -173,7 +168,6 @@
     return { total, used, pct };
   }
 
-  // Compact "used/total unit" pair so it fits inside the ring, matching the tray popup.
   function pairBytes(used, total) {
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
     let u = 0, s = Number(used || 0), t = Number(total || 0);
@@ -202,7 +196,6 @@
     }, 3200);
   }
 
-  /* ------------------------------------------------------------ nav + pages */
 
   function setupNavGlider() {
     const nav = $('#mainNav');
@@ -253,7 +246,6 @@
     setPage(name);
   }
 
-  /* ------------------------------------------------------------------ status */
 
   function applyStatus(s) {
     if (!s) return;
@@ -323,7 +315,6 @@
     return post('app.getStatus').then(applyStatus).catch(e => console.error(e));
   }
 
-  /* -------------------------------------------------------- folders / files */
 
   function shortName(path) {
     const raw = String(path || '');
@@ -388,7 +379,6 @@
     return { folder: fs.folder, prefix: fs.prefix || '', crumbs: (fs.crumbs || []).slice() };
   }
 
-  // Records where we were before moving somewhere new (Explorer-style back/forward stacks).
   function pushFilesHistory(targetFolder, targetPrefix) {
     const fs = state.files;
     const sameFolder = (fs.folder ? fs.folder.id : null) === (targetFolder ? targetFolder.id : null);
@@ -429,7 +419,6 @@
     renderBackupFolders((state.status && state.status.folders) || []);
   }
 
-  /* ------------------------------------------------- Explorer-style table */
 
   function fmtModified(iso) {
     if (!iso) return '';
@@ -444,7 +433,7 @@
   const CHEVRON = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>';
 
   function xCompare(a, b) {
-    if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1; // folders always on top
+    if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
     const { key, dir } = state.files.sort;
     let r = 0;
     if (key === 'mod') r = (a.modTs || 0) - (b.modTs || 0);
@@ -640,7 +629,6 @@
     renderX(list, folderItems.concat(fileItems), foot);
   }
 
-  /* ------------------------------------------------------------------ search */
 
   function initSearch() {
     const input = $('#filesSearch');
@@ -751,7 +739,6 @@
   }
 
   function searchRow(item, kind, context) {
-    // Kept for compatibility: builds a single Explorer-style row for a search hit.
     const name = item.name || pathName(item.relPath);
     const owner = (state.status && state.status.folders || []).find(f => f.id === item.folderId);
     const folderDetails = { folderId: item.folderId, prefix: item.prefix || '', label: name, path: item.relPath };
@@ -905,7 +892,6 @@
     }
   }
 
-  /* ----------------------------------------------------------- folder details */
 
   function setupDetailsModal() {
     const modal = $('#detailsModal');
@@ -919,7 +905,6 @@
     });
   }
 
-  /* ----------------------------------------------------------- folder versions */
 
   function setupVersionModal() {
     const modal = $('#versionsModal');
@@ -1122,7 +1107,6 @@
     }
   }
 
-  /* --------------------------------------------------------- dashboard list */
 
   function setupDashTabs() {
     const tabs = $('#dashTabs');
@@ -1178,7 +1162,6 @@
     });
   }
 
-  /* --------------------------------------------------------------- transfers */
 
   function setupTxTabs() {
     const tabs = $('#txTabs');
@@ -1199,7 +1182,7 @@
   }
 
   function txPercent(t) {
-    const total = (Number(t.size) || 0) * 2; // History copy + Current copy
+    const total = (Number(t.size) || 0) * 2;
     if (total <= 0) return 0;
     return clamp(Math.round((Number(t.done) || 0) * 100 / total), 0, 99);
   }
@@ -1266,7 +1249,6 @@
     });
   }
 
-  /* ---------------------------------------------------------------- settings */
 
   function applySettingsValues(s) {
     if (!s) return;
@@ -1410,7 +1392,6 @@
     });
   }
 
-  /* ---------------------------------------------------------------- unsaved */
 
   function askUnsaved(title, text) {
     return new Promise((resolve) => {
@@ -1439,8 +1420,6 @@
     });
   }
 
-  // Called from the native window's Closing handler. The window stays open until
-  // the user either saves, discards, or cancels.
   async function handleCloseRequest() {
     if (!state.dirty) { post('app.confirmClose').catch(() => { }); return; }
     const choice = await askUnsaved('Save changes before closing?', 'Your settings have unsaved changes. Save them before closing the window?');
@@ -1452,7 +1431,6 @@
     }
   }
 
-  /* ----------------------------------------------------------------- account */
 
   function upgradeStorage() {
     post('app.openUrl', { url: 'https://mega.io/pricing' }).catch(e => toast(e.message, 'error'));
@@ -1511,7 +1489,6 @@
     }
   }
 
-  /* ------------------------------------------------------------- recycle bin */
 
   async function loadBin() {
     try {
@@ -1625,7 +1602,6 @@
     }
   }
 
-  /* ------------------------------------------------------------------ update */
 
   function applyUpdateState(r) {
     state.update = r || { available: false };
@@ -1669,7 +1645,6 @@
     }
   }
 
-  /* ------------------------------------------------------------- date picker */
 
   function attachDatePicker(input) {
     if (!input) return null;
@@ -1829,7 +1804,6 @@
     return { set, close, button };
   }
 
-  /* -------------------------------------------------------------- dropdowns */
 
   function setupDropdowns() {
     $$('select').forEach(select => {
@@ -1902,7 +1876,6 @@
     $$('select').forEach(s => s.dispatchEvent(new Event('dd-sync')));
   }
 
-  /* ------------------------------------------------------ sliding tab gliders */
 
   function setupSlidingTabs(container, selector) {
     if (!container) return;
@@ -1938,7 +1911,6 @@
     moveNavGlider();
   }
 
-  /* ----------------------------------------------------------- account popup */
 
   function setupAccountPill() {
     const pill = $('#accountPill');
@@ -1982,7 +1954,6 @@
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
   }
 
-  /* ------------------------------------------------------------------ wiring */
 
   function wire() {
     $$('.nav-item').forEach(b => b.addEventListener('click', () => requestPage(b.dataset.page)));
@@ -1991,8 +1962,6 @@
     on('#winMax', 'click', () => post('window.maximize').catch(() => { }));
     on('#winClose', 'click', () => post('window.close').catch(() => { }));
 
-    // The whole title bar drags the window (not just the brand area on the left); only the
-    // buttons inside it are excluded so clicking them never starts a drag.
     on('#titlebar', 'mousedown', (e) => {
       if (e.button !== 0 || e.target.closest('button')) return;
       post('window.drag').catch(() => { });
@@ -2017,8 +1986,6 @@
 
     on('#btnAddFolderTop', 'click', addFolderFlow);
     on('#btnAddFolderFiles', 'click', addFolderFlow);
-    // WPF captures the physical side buttons and sends nav.history; DOM mouseup is a fallback
-    // for hosts that do deliver XBUTTON events. The timestamp prevents a double navigation.
     const sideButtonStamp = { 3: 0, 4: 0 };
     const handleSideButton = (dir) => {
       if (!dir) return;
@@ -2038,7 +2005,6 @@
       const dir = Number(d && d.dir) || 0;
       if (!dir) return;
       handleSideButton(dir);
-      // The native event is consumed by WPF; stamp both buttons so a stray DOM mouseup is ignored.
       sideButtonStamp[3] = sideButtonStamp[4] = Date.now() + 350;
     });
     on('#btnSessionSignIn', 'click', () => requestPage('account'));
@@ -2155,7 +2121,6 @@
     });
   }
 
-  /* -------------------------------------------------------------------- init */
 
   async function init() {
     setupNavGlider();

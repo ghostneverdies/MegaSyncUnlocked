@@ -48,13 +48,11 @@ public sealed class VersionService
         var fi = new FileInfo(localFullPath);
         var now = DateTime.UtcNow;
 
-        // daily checkpoint if none exists for today's UTC date
         bool isDaily = reason == "daily";
         if (!isDaily)
         {
             var versions = _db.ListVersions(file.Id, 200);
             var hasToday = versions.Any(v => v.CreatedUtc.Date == now.Date && v.IsDailyCheckpoint);
-            // mark as daily checkpoint if it's the first snapshot of the UTC day
             var anyToday = versions.Any(v => v.CreatedUtc.Date == now.Date);
             if (!anyToday) isDaily = true;
         }
@@ -176,10 +174,8 @@ public sealed class VersionService
         var versions = _db.ListVersions(file.Id, 10000).OrderByDescending(v => v.CreatedUtc).ToList();
         if (versions.Count == 0) return;
         var keep = new HashSet<long>();
-        // keep latest always
         keep.Add(versions[0].Id);
 
-        // keep daily checkpoints within retention
         var cutoffDaily = DateTime.UtcNow.Date.AddDays(-settings.DailyRetentionDays);
         var dailyByDay = versions.Where(v => v.IsDailyCheckpoint).GroupBy(v => v.CreatedUtc.Date);
         foreach (var g in dailyByDay)
@@ -188,18 +184,13 @@ public sealed class VersionService
             if (best.CreatedUtc.Date >= cutoffDaily) keep.Add(best.Id);
         }
 
-        // keep up to RecentVersionsPerDay for last 24h (and generally recent ones)
         var recentCutoff = DateTime.UtcNow.AddDays(-1);
         var recent = versions.Where(v => v.CreatedUtc >= recentCutoff).Take(settings.RecentVersionsPerDay);
         foreach (var v in recent) keep.Add(v.Id);
 
-        // also keep all versions within daily retention window? No - policy says daily for 30 days.
-        // We keep: latest + daily checkpoints within 30 days + recent 20 per day window.
         foreach (var v in versions)
         {
             if (keep.Contains(v.Id)) continue;
-            // never delete if it's the only remaining representative? latest already kept.
-            // delete from MEGA and DB
             try
             {
                 if (!string.IsNullOrWhiteSpace(v.RemoteNodeId))
@@ -211,17 +202,14 @@ public sealed class VersionService
             catch (Exception ex)
             {
                 Logger.Warn($"Prune delete failed for version {v.Id}: {ex.Message}");
-                continue; // don't remove DB row if remote delete failed
+                continue;
             }
-            // DB deletion: simple approach - delete row directly
             DeleteVersionRow(v.Id);
         }
     }
 
     private void DeleteVersionRow(long versionId)
     {
-        // small direct SQL via StateStore would be nicer; quick workaround using reflection-less approach not possible.
-        // We'll add a method on StateStore; for now use internal helper by exposing connection? easier to add method.
         _db.DeleteVersion(versionId);
     }
 }

@@ -1,5 +1,3 @@
-// Makes the WebView behave like a native app window: no reload, no dev tools, no browser
-// shortcuts, no context menu, no zoom, no drag-and-drop navigation, no accidental history jumps.
 (() => {
   const block = e => { e.preventDefault(); e.stopPropagation(); };
   document.addEventListener('contextmenu', block, true);
@@ -16,17 +14,14 @@
     if (k === 'browserback' || k === 'browserforward' || k === 'browserrefresh' || k === 'browsersearch') return block(e);
   }, true);
 
-  // Ctrl + wheel / pinch zoom
   document.addEventListener('wheel', e => { if (e.ctrlKey) e.preventDefault(); }, { passive: false, capture: true });
   ['gesturestart', 'gesturechange', 'gestureend'].forEach(t => document.addEventListener(t, block, true));
 
-  // Dropping a file onto the window must not navigate to it.
   ['dragover', 'drop', 'dragstart'].forEach(t => document.addEventListener(t, e => {
     if (t === 'dragstart' && e.target && e.target.closest && e.target.closest('input,textarea')) return;
     e.preventDefault();
   }, true));
 
-  // Side mouse buttons never trigger browser history; the app handles them itself (see app.js).
   ['mousedown', 'mouseup', 'auxclick', 'pointerdown', 'pointerup'].forEach(t =>
     document.addEventListener(t, e => { if (e.button === 3 || e.button === 4) e.preventDefault(); }, true));
 })();

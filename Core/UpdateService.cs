@@ -11,7 +11,6 @@ public record UpdateInfo(string Version, string ReleaseUrl, string? InstallerUrl
 
 public static class UpdateService
 {
-    /// <summary>Public repository whose GitHub release tags are the version source of truth.</summary>
     public const string RepoUrl = "https://github.com/ghostneverdies/MegaSyncUnlocked";
 
     public static readonly TimeSpan CheckInterval = TimeSpan.FromHours(12);
@@ -25,14 +24,9 @@ public static class UpdateService
         ? RepoUrl.TrimEnd('/') + "/releases/latest"
         : RepoUrl;
 
-    /// <summary>The running build version, normalized the same way as release tags (v1.0.0 -> 1.0.0).</summary>
     public static string CurrentVersion => NormalizeTag(
         typeof(UpdateService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0");
 
-    /// <summary>
-    /// Installed copies contain an install.mutex file next to the executable.
-    /// Portable copies do not ship it, so their presence tells us apart.
-    /// </summary>
     public static bool IsInstalled()
         => File.Exists(Path.Combine(AppContext.BaseDirectory, "install.mutex"));
 
@@ -72,11 +66,9 @@ public static class UpdateService
             ? DateTime.SpecifyKind(lastCheckUtc.Value, DateTimeKind.Utc)
             : lastCheckUtc.Value.ToUniversalTime();
         var elapsed = DateTime.UtcNow - last;
-        // A clock change or a future timestamp should not suppress checks indefinitely.
         return elapsed < TimeSpan.Zero || elapsed >= CheckInterval;
     }
 
-    /// <summary>Rebuilds the last detected update from persisted settings without hitting the network.</summary>
     public static UpdateInfo? Cached(AppSettings? settings)
     {
         if (settings == null || string.IsNullOrWhiteSpace(settings.UpdateVersion)) return null;
@@ -114,11 +106,6 @@ public static class UpdateService
         return null;
     }
 
-    /// <summary>
-    /// Checks the latest GitHub release tag (e.g. v1.0.0) and returns update info only when it is newer
-    /// than the running build. Automatic checks honour the persisted 12-hour interval; manual checks
-    /// always hit GitHub.
-    /// </summary>
     public static async Task<UpdateInfo?> CheckAsync(
         bool force = false, AppSettings? settings = null, StateStore? db = null)
     {
@@ -187,10 +174,6 @@ public static class UpdateService
         return Path.Combine(AppContext.BaseDirectory, name);
     }
 
-    /// <summary>
-    /// Installed builds run the Inno Setup helper. Portable builds download the release ZIP, stage it
-    /// in temp, and use a detached helper to copy the new files over the running copy after it exits.
-    /// </summary>
     public static async Task ApplyAsync(UpdateInfo info)
     {
         if (IsInstalled()) await ApplyInstalledAsync(info);

@@ -13,10 +13,6 @@ public sealed class MegaStore
 {
     private MegaApiClient _client = NewClient();
 
-    /// <summary>
-    /// The user agent is what MEGA shows under "Account > Session history", so identify as this app
-    /// instead of the library's default "MegaApiClient/x.y".
-    /// </summary>
     private static MegaApiClient NewClient()
     {
         try
@@ -33,16 +29,11 @@ public sealed class MegaStore
     private List<INode>? _nodes;
     private DateTime _nodesAt;
 
-    /// <summary>
-    /// Receives the number of bytes read from the local file while an upload runs. Set by the sync
-    /// engine on the worker thread right before it creates a snapshot.
-    /// </summary>
     [ThreadStatic] public static Action<long>? ProgressSink;
 
     public bool IsLoggedIn { get; private set; }
     public string? Email { get; private set; }
 
-    /// <summary>True when MEGA rejected our session (e.g. the user signed out on mega.io): API error -15 "bad session id".</summary>
     public static bool IsSessionError(Exception? ex)
     {
         for (var e = ex; e != null; e = e.InnerException)
@@ -54,10 +45,6 @@ public sealed class MegaStore
         return false;
     }
 
-    /// <summary>
-    /// Throws away the dead session. A fresh client is needed because MegaApiClient refuses a new
-    /// login while it still believes it is logged in, and Logout() itself fails on a dead session.
-    /// </summary>
     public void ResetClient()
     {
         lock (_lock)
@@ -127,7 +114,6 @@ public sealed class MegaStore
 
     public enum RootRename { NoSource, Renamed, TargetExists, Unsupported }
 
-    /// <summary>Renames a MEGA folder in place (same parent), keeping every node id and all history inside it.</summary>
     public RootRename RenameRemoteFolder(string oldPath, string newPath)
     {
         lock (_lock)
@@ -168,11 +154,6 @@ public sealed class MegaStore
         lock (_lock) { var i = _client.GetAccountInformation(); Quota.Used = i.UsedQuota; Quota.Total = i.TotalQuota; }
     }
 
-    /// <summary>
-    /// GetNodes() downloads the whole MEGA tree. Calling it for every upload made large backups
-    /// crawl (and look like they were syncing forever), so the tree is cached and kept up to date
-    /// locally as nodes are created or deleted. Callers must hold _lock.
-    /// </summary>
     private List<INode> Nodes()
     {
         if (_nodes == null || DateTime.UtcNow - _nodesAt > TimeSpan.FromMinutes(15))
@@ -196,7 +177,7 @@ public sealed class MegaStore
     {
         var hit = Nodes().FirstOrDefault(n => n.Id == nodeId);
         if (hit != null) return hit;
-        _nodes = null; // stale cache: refresh once
+        _nodes = null;
         return Nodes().FirstOrDefault(n => n.Id == nodeId);
     }
 
@@ -248,7 +229,7 @@ public sealed class MegaStore
             }
             catch
             {
-                _nodes = null; // the cached tree may be stale (e.g. folders removed in MEGA); reload next time
+                _nodes = null;
                 throw;
             }
         }
@@ -284,7 +265,6 @@ public sealed class MegaStore
     }
 }
 
-/// <summary>Read-only wrapper that reports how many bytes have been read from the inner stream.</summary>
 internal sealed class ProgressStream : Stream
 {
     private readonly Stream _inner;

@@ -26,8 +26,6 @@ public partial class MainWindow : Window
     {
         _db = db; _mega = mega; _engine = engine; _settings = settings;
         InitializeComponent();
-        // WebView2 can stay black until its host window is re-composed. Re-nudge it whenever the
-        // window becomes visible or is restored from minimized/maximized, not only on the first show.
         IsVisibleChanged += (_, e) =>
         {
             if (e.NewValue is true) QueueWebRepaint();
@@ -42,17 +40,11 @@ public partial class MainWindow : Window
     private void QueueWebRepaint()
         => Dispatcher.BeginInvoke(new Action(ForceWebRepaint), System.Windows.Threading.DispatcherPriority.ContextIdle);
 
-    /// <summary>
-    /// Forcibly recomposes the WebView2 HWND. Toggling visibility re-creates the host window and
-    /// a 1px resize makes DWM lay it out again, which is what fixes the occasional black frame.
-    /// </summary>
     private void ForceWebRepaint()
     {
         if (!IsVisible || WindowState == WindowState.Minimized) return;
         try
         {
-            // Hide/show re-composes the host window, and the 1px size change forces WebView2
-            // to lay out its HWND again. Together they clear the occasional black frame.
             Web.Visibility = Visibility.Hidden;
             Web.UpdateLayout();
             Web.Visibility = Visibility.Visible;
@@ -90,7 +82,6 @@ public partial class MainWindow : Window
             try { version = CoreWebView2Environment.GetAvailableBrowserVersionString(); } catch { version = null; }
             if (string.IsNullOrWhiteSpace(version))
             {
-                // App.OnStartup shows the WPF-UI ContentDialog and then shuts down.
                 Logger.Warn("WebView2 Runtime not available; waiting for install prompt");
                 return;
             }
@@ -116,8 +107,6 @@ public partial class MainWindow : Window
         {
             Web.Visibility = Visibility.Collapsed;
 
-            // A ContentDialog needs a ContentPresenter host. Host it in its own small window so the
-            // dialog never has to share a visual tree with WebView2 (which cannot be overlaid).
             var presenter = new System.Windows.Controls.ContentPresenter();
             host = new Window
             {
@@ -150,7 +139,8 @@ public partial class MainWindow : Window
                 try
                 {
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-                        "https://developer.microsoft.com/microsoft-edge/webview2/") { UseShellExecute = true });
+                        "https://developer.microsoft.com/microsoft-edge/webview2/")
+                    { UseShellExecute = true });
                 }
                 catch (Exception ex) { Logger.Warn("Failed to open WebView2 download page: " + ex.Message); }
             }
@@ -215,7 +205,6 @@ public partial class MainWindow : Window
             case "app.resume":
                 _engine.Pause(false); return _engine.GetStatus();
             case "app.scanNow":
-                // Runs in the background: a full scan can take very long and must not block the UI call.
                 _ = Task.Run(async () => { try { await _engine.ScanNowAsync(); } catch (Exception ex) { Logger.Warn("Scan failed: " + ex.Message); } });
                 await Task.Delay(60);
                 return _engine.GetStatus();
@@ -375,30 +364,39 @@ public partial class MainWindow : Window
     private object ListFiles(long folderId)
     {
         var files = _db.ListFiles(folderId, 2000);
-        return files.Select(f => new FileDto {
-            Id = f.Id, RelPath = f.RelPath, State = f.State.ToString(), Size = f.Size,
-            LastSnapshotUtc = f.LastSnapshotUtc?.ToString("o"), VersionCount = _db.CountVersions(f.Id), DeletedLocal = f.DeletedLocalUtc != null
+        return files.Select(f => new FileDto
+        {
+            Id = f.Id,
+            RelPath = f.RelPath,
+            State = f.State.ToString(),
+            Size = f.Size,
+            LastSnapshotUtc = f.LastSnapshotUtc?.ToString("o"),
+            VersionCount = _db.CountVersions(f.Id),
+            DeletedLocal = f.DeletedLocalUtc != null
         }).ToList();
     }
 
     private object ListVersions(long fileId)
     {
-        return _db.ListVersions(fileId, 500).Select(v => new VersionDto {
-            Id=v.Id, FileId=v.FileId, CreatedUtc=v.CreatedUtc.ToString("o"), Hash=v.Hash, Size=v.Size, Reason=v.Reason, IsDailyCheckpoint=v.IsDailyCheckpoint, RemotePath=v.RemotePath
+        return _db.ListVersions(fileId, 500).Select(v => new VersionDto
+        {
+            Id = v.Id,
+            FileId = v.FileId,
+            CreatedUtc = v.CreatedUtc.ToString("o"),
+            Hash = v.Hash,
+            Size = v.Size,
+            Reason = v.Reason,
+            IsDailyCheckpoint = v.IsDailyCheckpoint,
+            RemotePath = v.RemotePath
         }).ToList();
     }
 
-    /// <summary>Counts folders, files and bytes under a backed-up prefix (or the whole folder).</summary>
     private object FolderDetails(long folderId, string? prefix)
     {
         var d = _db.FolderDetails(folderId, prefix);
         return new { folders = d.folders, files = d.files, totalSize = d.totalSize };
     }
 
-    /// <summary>
-    /// Immediate child folders of a backed-up folder (or a nested prefix), derived from
-    /// indexed file paths. Keeps the Files page folder-centric without a separate tree table.
-    /// </summary>
     private object ListEntries(long folderId, string? prefix)
     {
         var scope = VersionService.NormalizePrefix(prefix);
@@ -462,10 +460,6 @@ public partial class MainWindow : Window
         return new { folders, files = fileRows, fileTotal = direct.Count };
     }
 
-    /// <summary>
-    /// Global search across every backed-up folder: matching folders (aggregated from the file
-    /// index) and matching files. Results are capped so the UI stays responsive.
-    /// </summary>
     private object SearchEntries(string? query)
     {
         var q = (query ?? "").Trim().Replace('\\', '/');
@@ -484,8 +478,6 @@ public partial class MainWindow : Window
                 .Where(f => f.State != FileState.DeletedLocal)
                 .ToList();
 
-            // The backed-up root itself is a searchable folder, so an empty root (no files
-            // indexed yet) still turns up by its own path or drive name.
             if (root.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
                 folderMap[(folder.Id, "")] = (folderFiles.Count, folderFiles.Sum(f => f.Size));
 
@@ -499,8 +491,6 @@ public partial class MainWindow : Window
                 if (fileHits.Count < maxFiles) fileHits.Add((folder.Id, file));
                 else fileOverflow = true;
 
-                // Every ancestor directory is a folder hit. Matching only the file name (or a
-                // full path) avoids treating "name.ext" as a folder when it is really a file.
                 var slash = rel.LastIndexOf('/');
                 var dir = slash > 0 ? rel[..slash] : "";
                 if (dir.Length > 0)
@@ -604,7 +594,8 @@ public partial class MainWindow : Window
     }
 
     private object ListFolderVersions(long folderId, string? prefix)
-    {        var scope = VersionService.NormalizePrefix(prefix);
+    {
+        var scope = VersionService.NormalizePrefix(prefix);
         var files = _db.ListFiles(folderId, 100000);
         var result = new List<VersionDto>();
         foreach (var file in files)
@@ -615,9 +606,17 @@ public partial class MainWindow : Window
                 && !rel.StartsWith(scope + "/", StringComparison.OrdinalIgnoreCase))
                 continue;
             foreach (var v in _db.ListVersions(file.Id, 500))
-                result.Add(new VersionDto {
-                    Id=v.Id, FileId=file.Id, RelPath=file.RelPath, CreatedUtc=v.CreatedUtc.ToString("o"),
-                    Hash=v.Hash, Size=v.Size, Reason=v.Reason, IsDailyCheckpoint=v.IsDailyCheckpoint, RemotePath=v.RemotePath
+                result.Add(new VersionDto
+                {
+                    Id = v.Id,
+                    FileId = file.Id,
+                    RelPath = file.RelPath,
+                    CreatedUtc = v.CreatedUtc.ToString("o"),
+                    Hash = v.Hash,
+                    Size = v.Size,
+                    Reason = v.Reason,
+                    IsDailyCheckpoint = v.IsDailyCheckpoint,
+                    RemotePath = v.RemotePath
                 });
         }
         return result.OrderByDescending(v => v.CreatedUtc).Take(2000).ToList();
@@ -724,7 +723,6 @@ public partial class MainWindow : Window
         error
     };
 
-    /// <summary>Pushed by the app-level updater timer so the title-bar button follows detected updates.</summary>
     public void PostUpdate(UpdateInfo? up, string? error = null)
         => _bridge?.SendEvent("update", UpdateState(up, error));
 
@@ -736,7 +734,6 @@ public partial class MainWindow : Window
         e.Cancel = true;
         if (_settingsDirty && _ready && Web.CoreWebView2 != null)
         {
-            // Keep the window visible so the in-app Save / Discard dialog can be answered.
             try
             {
                 _ = Web.CoreWebView2.ExecuteScriptAsync("window.__confirmUnsavedClose && window.__confirmUnsavedClose();");
@@ -805,8 +802,6 @@ public partial class MainWindow : Window
     {
         try
         {
-            // Dark title bar (20) + rounded corners (33). The border colour (34) is a DWM
-            // attribute, so Windows draws the accent outline itself instead of a WPF border.
             var dark = 1;
             DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int));
             var round = 2;
@@ -825,7 +820,6 @@ public partial class MainWindow : Window
                 return (int)(((argb & 0x000000FF) << 16) | (argb & 0x0000FF00) | ((argb >> 16) & 0x000000FF));
         }
         catch { }
-        // COLORREF for the app's red accent (#f2474d).
         return unchecked((int)0x004D47F2);
     }
 
@@ -867,7 +861,7 @@ public partial class MainWindow : Window
     private const uint MONITOR_DEFAULTTONEAREST = 2;
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+    [DllImport("user32.dll")][return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
