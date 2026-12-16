@@ -1,8 +1,9 @@
-﻿bin/
-obj/
-*.user
-*.suo
-.vs/
-.tmp/
-dist/
-artifacts/
+﻿# Rust
+/target/
+*.log
+
+# Tauri
+/src-tauri/target/
+
+# Node/preview
+node_modules/

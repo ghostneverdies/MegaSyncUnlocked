@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Frontend/Assets/app.ico" alt="MegaSyncUnlocked" width="128" height="128">
+<img src="icons/icon.png" alt="MegaSyncUnlocked" width="128" height="128">
 
 # MegaSyncUnlocked
 
@@ -12,8 +12,8 @@ Back up folders and whole disks to MEGA, with a version history you control.
 [![License](https://img.shields.io/github/license/ghostneverdies/MegaSyncUnlocked?style=for-the-badge&color=2b2d31)](LICENSE)
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square&logo=windows&logoColor=white)
-![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?style=flat-square&logo=dotnet&logoColor=white)
-![WebView2](https://img.shields.io/badge/UI-WebView2-0F9D58?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-1.8x-DEA584?style=flat-square&logo=rust&logoColor=white)
+![Tauri](https://img.shields.io/badge/UI-Tauri-24C8B8?style=flat-square&logo=tauri&logoColor=white)
 ![Stars](https://img.shields.io/github/stars/ghostneverdies/MegaSyncUnlocked?style=flat-square&color=2b2d31)
 ![Last commit](https://img.shields.io/github/last-commit/ghostneverdies/MegaSyncUnlocked?style=flat-square&color=2b2d31)
 
@@ -26,7 +26,7 @@ Back up folders and whole disks to MEGA, with a version history you control.
 
 MegaSyncUnlocked watches the folders you pick and uploads changes to your MEGA account as ordinary files. It does not mirror deletions. Every time a file changes, the new content is saved as a separate version, so you can go back to an earlier copy of a document, or rewind a whole folder to how it looked at a given time.
 
-It is meant as a free alternative to the official MEGA desktop app for the job most people use it for: keeping folders backed up to MEGA. There is no paid tier and nothing in the app is locked. It signs in with your own account and talks to MEGA through the public API, using the community [MegaApiClient](https://github.com/gpailler/MegaApiClient) library. It does not bypass or work around any of MEGA's limits, so the storage and transfer quotas of your account still apply.
+It is meant as a free alternative to the official MEGA desktop app for the job most people use it for: keeping folders backed up to MEGA. There is no paid tier and nothing in the app is locked. It signs in with your own account and talks to MEGA through the public API, using the community [mega-rs](https://github.com/nicoulaj/mega-rs) crate. It does not bypass or work around any of MEGA's limits, so the storage and transfer quotas of your account still apply.
 
 It is built for the case where regular sync is the wrong tool: you want a safety net behind your files, not a second copy that changes whenever the first one does.
 
@@ -44,10 +44,9 @@ It is built for the case where regular sync is the wrong tool: you want a safety
 ### Requirements
 
 - Windows 10 or 11, 64-bit
-- [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0)
 - Microsoft Edge WebView2 Runtime, which is already present on Windows 11 and most up to date Windows 10 systems
 
-The release builds are framework-dependent, which keeps the download small. If the runtime is missing, the installer will tell you and point you to the download page.
+Release builds bundle the Rust backend into a single executable with the existing HTML/CSS/JS UI inside Tauri.
 
 ### Installer
 
@@ -99,22 +98,21 @@ If you sign out of MEGA from the website while the app is running, the app signs
 
 ## Building from source
 
-You need Windows and the .NET 8 SDK.
+You need Windows, the Rust toolchain and the Tauri prerequisites.
 
 ```powershell
 git clone https://github.com/ghostneverdies/MegaSyncUnlocked.git
 cd MegaSyncUnlocked
-dotnet run
+cargo run
 ```
 
-To produce the same files as a release:
+To produce release bundles:
 
 ```powershell
-dotnet publish -c Release -r win-x64 --self-contained false -o artifacts\publish
-iscc /DAppVersion=1.0.0 /DPublishDir=%CD%\artifacts\publish packaging\MegaSyncUnlocked.iss
+cargo tauri build
 ```
 
-The second command needs [Inno Setup 6](https://jrsoftware.org/isinfo.php). The installer is written to `dist\`.
+Tauri writes installers and portable bundles under `target\release\bundle\`.
 
 ## Releases
 
@@ -126,11 +124,10 @@ MegaSyncUnlocked is an independent project. It is not made, endorsed or supporte
 
 ## Built with
 
-- [MegaApiClient](https://github.com/gpailler/MegaApiClient) for talking to MEGA
-- [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) for the interface
-- [H.NotifyIcon](https://github.com/HavenDV/H.NotifyIcon) for the tray icon
-- [WPF-UI](https://github.com/lepoco/wpfui)
-- [Inno Setup](https://jrsoftware.org/isinfo.php) for the installer
+- [mega-rs](https://github.com/nicoulaj/mega-rs) for talking to MEGA
+- [Tauri](https://tauri.app/) and the system WebView for the interface
+- [rusqlite](https://github.com/rusqlite/rusqlite) for the local backup index
+- [notify](https://github.com/notify-rs/notify) for filesystem watching
 
 ## License
 

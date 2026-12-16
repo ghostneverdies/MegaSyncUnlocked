@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MegaSyncUnlocked",
+  "version": "1.0.0",
+  "identifier": "com.megasyncunlocked.app",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "MegaSyncUnlocked",
+        "width": 1180,
+        "height": 740,
+        "minWidth": 840,
+        "minHeight": 560,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": false,
+        "center": true
+      },
+      {
+        "label": "popup",
+        "title": "MegaSyncUnlocked",
+        "url": "popup.html",
+        "width": 400,
+        "height": 560,
+        "minWidth": 400,
+        "minHeight": 420,
+        "resizable": false,
+        "fullscreen": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "center": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}
