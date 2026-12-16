@@ -2822,3 +2822,33 @@ img {
     grid-template-columns: 30px 40px minmax(0, 1fr) 110px 90px;
   }
 }
+
+/* Transfers: the page fills the window and only the list inside the card scrolls. */
+.main:has(#page-transfers.active) {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding-bottom: 24px;
+}
+
+#page-transfers.active {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
+#page-transfers.active>.panel {
+  flex: 1 1 auto;
+  min-height: 240px;
+  display: flex;
+  flex-direction: column;
+}
+
+#page-transfers.active>.panel .dash-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}

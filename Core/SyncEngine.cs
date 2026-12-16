@@ -13,6 +13,9 @@ public sealed class SyncEngine : IDisposable
     private readonly ConcurrentDictionary<string, Timer> _debounceTimers = new();
     private readonly List<FileSystemWatcher> _watchers = new();
     private readonly SemaphoreSlim _uploadSem;
+    private readonly object _limitLock = new();
+    private int _uploadLimit;
+    private readonly ConcurrentDictionary<string, byte> _pendingQueued = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly object _statusLock = new();
     private bool _paused;
@@ -25,6 +28,41 @@ public sealed class SyncEngine : IDisposable
     private readonly ConcurrentDictionary<string, byte> _inFlight = new();
     private volatile bool _sessionExpired;
     private int _sessionHandling;
+    private readonly object _watchLock = new();
+    private readonly ConcurrentDictionary<long, int> _failCounts = new();
+    private readonly ConcurrentDictionary<long, Timer> _rescanTimers = new();
+    private readonly ConcurrentDictionary<long, DateTime> _massWarned = new();
+    private DateTime _lastReconcile = DateTime.UtcNow;
+    private static readonly TimeSpan ReconcileEvery = TimeSpan.FromMinutes(20);
+
+    /// <summary>Raised once when the MEGA session is lost and the user has to sign in again.</summary>
+    public event Action? SessionExpired;
+
+    private void MarkSessionExpired()
+    {
+        var was = _sessionExpired;
+        _sessionExpired = true;
+        if (!was) { try { SessionExpired?.Invoke(); } catch (Exception ex) { Logger.Warn("SessionExpired handler failed: " + ex.Message); } }
+    }
+
+    /// <summary>Call after a successful interactive sign-in so a later expiry is announced again.</summary>
+    public void NotifySignedIn()
+    {
+        _sessionExpired = false;
+        _failCounts.Clear();
+        RaiseStatus();
+    }
+
+    private sealed class StorageFullException : IOException
+    {
+        public StorageFullException() : base("MEGA storage is full. Free up space or upgrade your plan; uploads will retry automatically.") { }
+    }
+
+    private static TimeSpan Backoff(int failures)
+        => TimeSpan.FromSeconds(Math.Min(1800, 30 * Math.Pow(2, Math.Clamp(failures, 1, 7) - 1)));
+
+    private static bool SamePath(string a, string b)
+        => string.Equals(a.TrimEnd('\\', '/'), b.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
 
     public void OnSessionLost(string? reason = null)
     {
@@ -47,10 +85,10 @@ public sealed class SyncEngine : IDisposable
                 catch (Exception ex) { Logger.Warn("Automatic re-login failed: " + ex.Message); _mega.ResetClient(); }
             }
             _db.SaveAuth(auth.email, null, null);
-            _sessionExpired = true;
+            MarkSessionExpired();
             _db.AddActivity("warn", "MEGA session ended (signed out on another device?). Sign in again to resume backups.");
         }
-        catch (Exception ex) { Logger.Error("OnSessionLost failed", ex); _sessionExpired = true; }
+        catch (Exception ex) { Logger.Error("OnSessionLost failed", ex); MarkSessionExpired(); }
         finally
         {
             Interlocked.Exchange(ref _sessionHandling, 0);
@@ -161,6 +199,26 @@ public sealed class SyncEngine : IDisposable
         });
     }
 
+    /// <summary>Applies a new "max concurrent uploads" value immediately (no restart needed).</summary>
+    public void SetMaxConcurrentUploads(int n)
+    {
+        n = Math.Clamp(n, 1, 16);
+        lock (_limitLock)
+        {
+            var delta = n - _uploadLimit;
+            _uploadLimit = n;
+            if (delta > 0) { try { _uploadSem.Release(delta); } catch (ObjectDisposedException) { } }
+            else if (delta < 0)
+            {
+                // Take permits back as running uploads finish, without blocking the caller.
+                for (var i = 0; i < -delta; i++)
+                    _ = Task.Run(async () => { try { await _uploadSem.WaitAsync(_cts.Token); } catch { } });
+            }
+        }
+        _mega.SetMaxParallel(n);
+        Logger.Info($"Max concurrent uploads set to {n}");
+    }
+
     private void EnqueueUpload(Func<Task> work)
     {
         Interlocked.Increment(ref _queued);
@@ -186,7 +244,9 @@ public sealed class SyncEngine : IDisposable
     {
         _db = db; _mega = mega; _settings = settings;
         _versions = new VersionService(db, mega, settings);
-        _uploadSem = new SemaphoreSlim(Math.Max(1, settings.MaxConcurrentUploads));
+        _uploadLimit = Math.Clamp(settings.MaxConcurrentUploads, 1, 16);
+        _uploadSem = new SemaphoreSlim(_uploadLimit);
+        _mega.SetMaxParallel(_uploadLimit);
         _paused = settings.Paused;
         _transfers.Changed += RaiseStatus;
         try { _lastSyncUtc = _db.LastSnapshotOverall(); } catch { }
@@ -219,6 +279,7 @@ public sealed class SyncEngine : IDisposable
             StatusText = expired ? "Session expired - sign in again" : _paused ? "Paused" : (lastError != null ? $"Error: {lastError}" : (syncing ? "Syncing..." : "Up to date")),
             SessionExpired = expired,
             AccountEmail = _mega.Email,
+            SavedEmail = _mega.IsLoggedIn ? null : SafeSavedEmail(),
             SignedIn = _mega.IsLoggedIn,
             PendingCount = pending,
             LastSyncUtc = lastSync?.ToString("o"),
@@ -230,6 +291,8 @@ public sealed class SyncEngine : IDisposable
             ActiveTransfers = _transfers.ActiveCount
         };
     }
+
+    private string? SafeSavedEmail() { try { return _db.LoadAuthEmail(); } catch { return null; } }
 
     public void Start()
     {
@@ -274,13 +337,94 @@ public sealed class SyncEngine : IDisposable
         if (f != null)
         {
             _db.AddActivity("info", "Removed folder from backup", f.LocalPath);
-            foreach (var w in _watchers.ToList().Where(w => string.Equals(w.Path.TrimEnd('\\'), f.LocalPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
-            {
-                try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
-                _watchers.Remove(w);
-            }
+            DisposeWatchersFor(f.LocalPath);
         }
         RaiseStatus();
+    }
+
+    private void DisposeWatchersFor(string path)
+    {
+        List<FileSystemWatcher> hit;
+        lock (_watchLock) { hit = _watchers.Where(w => SamePath(w.Path, path)).ToList(); foreach (var w in hit) _watchers.Remove(w); }
+        foreach (var w in hit) { try { w.EnableRaisingEvents = false; w.Dispose(); } catch { } }
+    }
+
+    /// <summary>
+    /// Points an existing backed-up folder (for example one carried over from another PC) at a folder on
+    /// this PC. Optionally downloads the latest version of every file from MEGA first. If any download
+    /// fails the folder is NOT linked, because the scan would treat the missing files as deleted.
+    /// </summary>
+    public async Task RelocateFolderAsync(long folderId, string newPath, bool downloadFirst)
+    {
+        var folder = _db.GetFolder(folderId) ?? throw new InvalidOperationException("Folder not found.");
+        var full = Path.GetFullPath(newPath);
+        if (IsSelfPath(full.TrimEnd('\\', '/') + Path.DirectorySeparatorChar))
+            throw new InvalidOperationException("That folder is used by MegaSyncUnlocked itself. Pick another one.");
+        var oldPath = folder.LocalPath;
+
+        if (downloadFirst)
+        {
+            if (!_mega.IsLoggedIn) throw new InvalidOperationException("Sign in to MEGA first.");
+            BeginBusy();
+            try { await Task.Run(() => RestoreFolderTo(folder, full)); }
+            finally { EndBusy(); }
+        }
+        else Directory.CreateDirectory(full);
+
+        _db.RelinkFolder(folderId, full);
+        DisposeWatchersFor(oldPath);
+        _db.AddActivity("info", "Folder relocated", full);
+        Logger.Info($"Folder {folderId} relocated '{oldPath}' -> '{full}'");
+
+        var updated = _db.GetFolder(folderId)!;
+        AttachWatcher(updated);
+        RaiseStatus();
+        _ = Task.Run(() => InitialScan(updated));
+    }
+
+    private void RestoreFolderTo(WatchedFolder folder, string destRoot)
+    {
+        var rootFull = Path.GetFullPath(destRoot).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        var files = _db.ListFiles(folder.Id, 10_000_000)
+            .Where(f => f.State != FileState.DeletedLocal && f.State != FileState.Ignored).ToList();
+        Directory.CreateDirectory(destRoot);
+        _db.AddActivity("info", $"Downloading {files.Count} file(s) from MEGA", destRoot);
+        int done = 0, skipped = 0, failed = 0, handled = 0;
+
+        foreach (var f in files)
+        {
+            _cts.Token.ThrowIfCancellationRequested();
+            handled++;
+            var v = _db.ListVersions(f.Id, 1).FirstOrDefault();
+            if (v == null) continue;
+            try
+            {
+                var dest = Path.GetFullPath(Path.Combine(destRoot, f.RelPath.Replace('/', Path.DirectorySeparatorChar)));
+                if (!dest.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Path escapes the target folder.");
+                if (File.Exists(dest) && new FileInfo(dest).Length == v.Size
+                    && string.Equals(HashUtil.Sha256File(dest), v.Hash, StringComparison.OrdinalIgnoreCase))
+                { skipped++; continue; }
+                _mega.DownloadFile(v.RemoteNodeId, dest);
+                done++;
+            }
+            catch (Exception ex)
+            {
+                if (MegaStore.IsSessionError(ex)) { OnSessionLost(ex.Message); throw; }
+                failed++;
+                Logger.Warn($"Download failed '{f.RelPath}': {ex.Message}");
+            }
+            if (handled % 25 == 0)
+            {
+                _db.AddActivity("info", $"Downloaded {handled} of {files.Count} file(s)...", destRoot);
+                RaiseStatus();
+            }
+        }
+
+        _db.AddActivity(failed == 0 ? "info" : "error",
+            $"Download finished: {done} new, {skipped} already present, {failed} failed", destRoot);
+        if (failed > 0)
+            throw new InvalidOperationException($"{failed} file(s) could not be downloaded, so the folder was not linked. Run Relocate again to resume; files already downloaded are skipped.");
     }
 
     public async Task ScanNowAsync()
@@ -342,13 +486,22 @@ public sealed class SyncEngine : IDisposable
     {
         try
         {
-            if (!Directory.Exists(folder.LocalPath)) Directory.CreateDirectory(folder.LocalPath);
-            var fsw = new FileSystemWatcher(folder.LocalPath) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime };
+            // Never create the folder: a missing folder usually means an unplugged drive or a PC move,
+            // and creating it empty would make every tracked file look deleted.
+            if (!Directory.Exists(folder.LocalPath)) { Logger.Warn($"Folder unavailable, not watching yet: '{folder.LocalPath}'"); return; }
+            lock (_watchLock) { if (_watchers.Any(w => SamePath(w.Path, folder.LocalPath))) return; }
+            var fsw = new FileSystemWatcher(folder.LocalPath)
+            {
+                IncludeSubdirectories = true,
+                InternalBufferSize = 64 * 1024,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime
+            };
             FileSystemEventHandler handler = (_, e) => OnFsEvent(folder, e.FullPath, e.ChangeType.ToString());
             RenamedEventHandler ren = (_, e) => { OnFsEvent(folder, e.FullPath, "Renamed"); if (!string.IsNullOrEmpty(e.OldFullPath)) OnFsDelete(folder, e.OldFullPath); };
             fsw.Changed += handler; fsw.Created += handler; fsw.Renamed += ren; fsw.Deleted += (_, e) => OnFsDelete(folder, e.FullPath);
+            fsw.Error += (_, e) => OnWatcherError(folder, fsw, e.GetException());
             fsw.EnableRaisingEvents = true;
-            _watchers.Add(fsw);
+            lock (_watchLock) _watchers.Add(fsw);
             Logger.Debug($"Watcher attached '{folder.LocalPath}'");
         }
         catch (Exception ex)
@@ -356,6 +509,49 @@ public sealed class SyncEngine : IDisposable
             Logger.Error($"Watcher attach failed for '{folder.LocalPath}'", ex);
             lock (_statusLock) _lastError = ex.Message;
         }
+    }
+
+    private void OnWatcherError(WatchedFolder folder, FileSystemWatcher fsw, Exception? ex)
+    {
+        // Buffer overflow or the folder/drive went away: events were lost. Drop this watcher, let
+        // EnsureWatchers re-create it, and rescan to catch up on whatever was missed.
+        Logger.Warn($"Watcher error on '{folder.LocalPath}': {ex?.Message}");
+        lock (_watchLock) _watchers.Remove(fsw);
+        try { fsw.EnableRaisingEvents = false; fsw.Dispose(); } catch { }
+        ScheduleFolderRescan(folder, 10);
+    }
+
+    private void EnsureWatchers()
+    {
+        foreach (var f in _db.GetFolders().Where(x => x.Enabled))
+        {
+            bool has;
+            lock (_watchLock) has = _watchers.Any(w => SamePath(w.Path, f.LocalPath));
+            if (has || !Directory.Exists(f.LocalPath)) continue;
+            AttachWatcher(f);
+            ScheduleFolderRescan(f, 5);
+        }
+    }
+
+    private void ScheduleFolderRescan(WatchedFolder folder, int delaySeconds)
+    {
+        if (_cts.IsCancellationRequested) return;
+        var due = TimeSpan.FromSeconds(delaySeconds);
+        _rescanTimers.AddOrUpdate(folder.Id,
+            _ => new Timer(_ => RunFolderRescan(folder.Id), null, due, Timeout.InfiniteTimeSpan),
+            (_, t) => { try { t.Change(due, Timeout.InfiniteTimeSpan); } catch { } return t; });
+    }
+
+    private void RunFolderRescan(long folderId)
+    {
+        try
+        {
+            if (_paused || _cts.IsCancellationRequested) return;
+            var f = _db.GetFolder(folderId);
+            if (f == null || !f.Enabled) return;
+            InitialScan(f);
+        }
+        catch (Exception ex) { Logger.Warn("Folder rescan failed: " + ex.Message); }
     }
 
     private void OnFsDelete(WatchedFolder folder, string fullPath)
@@ -372,6 +568,16 @@ public sealed class SyncEngine : IDisposable
                 _db.AddActivity("info", "Local delete detected (kept in MEGA)", rel);
                 Logger.Info($"Local delete marked (no remote delete): {rel}");
             }
+            else
+            {
+                // Not a tracked file: may be a directory that was deleted or renamed away.
+                var n = _db.MarkDeletedByPrefix(folder.Id, rel);
+                if (n > 0)
+                {
+                    _db.AddActivity("info", $"Folder removed locally; {n} file(s) kept in MEGA", rel);
+                    Logger.Info($"Folder delete marked {n} file(s): {rel}");
+                }
+            }
         }
         catch (Exception ex) { Logger.Error($"OnFsDelete error '{rel}'", ex); }
     }
@@ -381,6 +587,14 @@ public sealed class SyncEngine : IDisposable
         if (_paused) return;
         if (!TryGetRel(folder, fullPath, out var rel)) return;
         if (IsExcluded(rel)) return;
+        bool isDir;
+        try { isDir = Directory.Exists(fullPath); } catch { isDir = false; }
+        if (isDir)
+        {
+            // Directory moved/created: no per-file events follow, so rescan the tree shortly.
+            if (kind != "Changed") ScheduleFolderRescan(folder, 10);
+            return;
+        }
         var key = folder.Id + "|" + rel.ToLowerInvariant();
         _lastEvent[key] = DateTime.UtcNow;
         var timer = _debounceTimers.AddOrUpdate(key,
@@ -391,6 +605,8 @@ public sealed class SyncEngine : IDisposable
 
     private void DebounceFire(WatchedFolder folder, string fullPath, string rel, string key)
     {
+        if (_debounceTimers.TryRemove(key, out var done)) { try { done.Dispose(); } catch { } }
+        _lastEvent.TryRemove(key, out _);
         EnqueueUpload(async () =>
         {
             try { await ProcessFileAsync(folder, fullPath, rel, "change", false); }
@@ -459,7 +675,8 @@ public sealed class SyncEngine : IDisposable
         try { hash = HashUtil.Sha256File(fullPath); }
         catch (Exception ex) { Logger.Warn($"Hash failed '{rel}': {ex.Message}"); return; }
 
-        var rec = _db.GetFile(folder.Id, rel) ?? new FileRecord { FolderId = folder.Id, RelPath = rel, State = FileState.New };
+        var rec = _db.GetFile(folder.Id, rel) ?? new FileRecord { FolderId = folder.Id, RelPath = rel, State = FileState.New, Size = fi.Length, LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks };
+        if (rec.Id == 0) rec = _db.UpsertFile(rec);
         var now = DateTime.UtcNow;
         var changed = !string.Equals(rec.LastSnapshotHash, hash, StringComparison.OrdinalIgnoreCase);
         if (!changed)
@@ -489,10 +706,10 @@ public sealed class SyncEngine : IDisposable
             return;
         }
 
-        await DoSnapshotAsync(folder, rec, fullPath, reason == "initial" ? "initial" : (reason == "manual" ? "manual" : "change"));
+        await DoSnapshotAsync(folder, rec, fullPath, reason == "initial" ? "initial" : (reason == "manual" ? "manual" : "change"), hash, fi.Length, fi.LastWriteTimeUtc);
     }
 
-    private async Task DoSnapshotAsync(WatchedFolder folder, FileRecord rec, string fullPath, string reason)
+    private async Task DoSnapshotAsync(WatchedFolder folder, FileRecord rec, string fullPath, string reason, string? knownHash = null, long knownLen = 0, DateTime knownWriteUtc = default)
     {
         if (WaitingForSignIn) return;
         if (_mega.IsLoggedIn) _sessionExpired = false;
@@ -525,17 +742,30 @@ public sealed class SyncEngine : IDisposable
 
             long len = 0;
             try { len = new FileInfo(fullPath).Length; } catch { }
+            if (Quota.Total > 0 && Quota.Used + 2 * len > Quota.Total) throw new StorageFullException();
             txId = _transfers.Begin(rec.RelPath, len);
             var id = txId;
 
             await Task.Run(() =>
             {
                 MegaStore.ProgressSink = n => _transfers.AddBytes(id, n);
-                try { _versions.CreateSnapshot(folder, rec, fullPath, reason); }
+                try { _versions.CreateSnapshot(folder, rec, fullPath, reason, knownHash, knownLen, knownWriteUtc); }
                 finally { MegaStore.ProgressSink = null; }
             });
             _transfers.Complete(txId);
+            _failCounts.TryRemove(rec.Id, out _);
             lock (_statusLock) { _lastSyncUtc = DateTime.UtcNow; _lastError = null; }
+        }
+        catch (FileChangedDuringUploadException ex)
+        {
+            // Still being written: not an error. Try again with a growing delay.
+            if (txId != 0) _transfers.Fail(txId, "File changed during upload");
+            var n = _failCounts.AddOrUpdate(rec.Id, 1, (_, c) => c + 1);
+            rec.State = FileState.Pending;
+            rec.PendingSnapshot = true;
+            rec.NextSnapshotAllowedUtc = DateTime.UtcNow + Backoff(n);
+            _db.UpsertFile(rec);
+            Logger.Info(ex.Message + " Will retry.");
         }
         catch (Exception ex)
         {
@@ -550,8 +780,10 @@ public sealed class SyncEngine : IDisposable
             }
             Logger.Error($"Snapshot failed '{rec.RelPath}'", ex);
             if (txId != 0) _transfers.Fail(txId, ex.Message);
+            var failures = _failCounts.AddOrUpdate(rec.Id, 1, (_, c) => c + 1);
             rec.State = FileState.Error;
             rec.PendingSnapshot = true;
+            rec.NextSnapshotAllowedUtc = DateTime.UtcNow + (ex is StorageFullException ? TimeSpan.FromMinutes(15) : Backoff(failures));
             _db.UpsertFile(rec);
             _db.AddActivity("error", "Snapshot failed: " + ex.Message, rec.RelPath);
             lock (_statusLock) _lastError = ex.Message;
@@ -567,6 +799,15 @@ public sealed class SyncEngine : IDisposable
     {
         try
         {
+            // A file that hasn't been written for a while is already stable; don't sleep on it.
+            var first = new FileInfo(fullPath);
+            if (!first.Exists) return false;
+            if (DateTime.UtcNow - first.LastWriteTimeUtc > TimeSpan.FromSeconds(10))
+            {
+                try { using var probe = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); return true; }
+                catch (IOException) { /* locked right now: fall through to the slow check */ }
+            }
+
             const int checks = 3;
             long lastLen = -1;
             DateTime lastWrite = DateTime.MinValue;
@@ -601,7 +842,17 @@ public sealed class SyncEngine : IDisposable
             try
             {
                 await Task.Delay(15000, _cts.Token);
+                try { EnsureWatchers(); } catch (Exception ex) { Logger.Warn("EnsureWatchers: " + ex.Message); }
                 if (_paused || WaitingForSignIn) continue;
+                if (_mega.IsLoggedIn && DateTime.UtcNow - _lastReconcile > ReconcileEvery)
+                {
+                    // Safety net for missed file-system events (sleep/resume, overflow, network shares).
+                    _lastReconcile = DateTime.UtcNow;
+                    foreach (var f in _db.GetFolders().Where(x => x.Enabled && Directory.Exists(x.LocalPath)))
+                    {
+                        try { await Task.Run(() => InitialScan(f)); } catch (Exception ex) { Logger.Warn("Reconcile scan: " + ex.Message); }
+                    }
+                }
                 MigrateRemoteRoot();
                 try { _mega.RefreshQuota(); _versions.PurgeExpired(); }
                 catch (Exception ex)
@@ -620,14 +871,16 @@ public sealed class SyncEngine : IDisposable
         }
     }
 
-    private async Task ProcessPendingDueAsync(bool force)
+    private Task ProcessPendingDueAsync(bool force)
     {
         var due = _db.ListPendingDueFiles(DateTime.UtcNow);
+        if (due.Count == 0) return Task.CompletedTask;
+        var folders = _db.GetFolders().ToDictionary(f => f.Id);
         foreach (var file in due)
         {
-            if (_paused && !force) return;
-            var folder = _db.GetFolders().FirstOrDefault(f => f.Id == file.FolderId);
-            if (folder == null || !folder.Enabled) continue;
+            if (_paused && !force) break;
+            if (_cts.IsCancellationRequested) break;
+            if (!folders.TryGetValue(file.FolderId, out var folder) || !folder.Enabled) continue;
             var full = Path.Combine(folder.LocalPath, file.RelPath);
             if (IsSelfPath(full))
             {
@@ -635,10 +888,59 @@ public sealed class SyncEngine : IDisposable
                 _db.UpsertFile(file);
                 continue;
             }
+            // Folder root unreachable (unplugged drive, offline share): wait, don't treat files as deleted.
+            if (!Directory.Exists(folder.LocalPath)) continue;
             if (!File.Exists(full)) { _db.MarkDeleted(file.Id); continue; }
-            await _uploadSem.WaitAsync(_cts.Token);
-            try { await DoSnapshotAsync(folder, file, full, "change"); }
-            finally { _uploadSem.Release(); }
+
+            // Hand each file to the shared upload pool (so they run in parallel), once only.
+            var key = file.FolderId + "|" + file.RelPath.ToLowerInvariant();
+            if (!_pendingQueued.TryAdd(key, 0)) continue;
+            var f = file; var fo = folder;
+            EnqueueUpload(async () =>
+            {
+                try { await DoSnapshotAsync(fo, f, full, "change"); }
+                finally { _pendingQueued.TryRemove(key, out _); }
+            });
+        }
+        return Task.CompletedTask;
+    }
+
+    private sealed class ScanState { public bool Complete = true; }
+
+    private bool IsExcludedDirName(string name)
+    {
+        foreach (var ex in _settings.ExcludeFolders)
+            if (string.Equals(name, ex, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Walks a folder tree without aborting on the first unreadable directory, without following
+    /// symlinks/junctions (no loops), and without descending into excluded folders such as node_modules.
+    /// </summary>
+    private IEnumerable<FileInfo> WalkFiles(string root, ScanState st)
+    {
+        var stack = new Stack<string>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            if (_cts.IsCancellationRequested) { st.Complete = false; yield break; }
+            var dir = stack.Pop();
+            List<FileSystemInfo> entries;
+            try { entries = new DirectoryInfo(dir).EnumerateFileSystemInfos().ToList(); }
+            catch (UnauthorizedAccessException) { continue; }
+            catch (Exception ex) { st.Complete = false; Logger.Debug($"Cannot read '{dir}': {ex.Message}"); continue; }
+            foreach (var e in entries)
+            {
+                if (e is DirectoryInfo d)
+                {
+                    if ((d.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if (IsExcludedDirName(d.Name)) continue;
+                    if (IsSelfPath(d.FullName + Path.DirectorySeparatorChar)) continue;
+                    stack.Push(d.FullName);
+                }
+                else if (e is FileInfo fi) yield return fi;
+            }
         }
     }
 
@@ -650,42 +952,72 @@ public sealed class SyncEngine : IDisposable
         BeginBusy();
         try
         {
-            foreach (var path in Directory.EnumerateFiles(folder.LocalPath, "*", SearchOption.AllDirectories))
+            // Pass 1: walk the tree and classify every file in memory (no per-file database round trips).
+            var known = new Dictionary<string, FileRecord>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in _db.ListFiles(folder.Id, int.MaxValue)) known[r.RelPath] = r;
+
+            var st = new ScanState();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var inserts = new List<FileRecord>();
+            var work = new List<(string path, string rel, string reason)>();
+            foreach (var fi in WalkFiles(folder.LocalPath, st))
             {
                 if (_cts.IsCancellationRequested) break;
-                if (!TryGetRel(folder, path, out var rel)) continue;
+                if (!TryGetRel(folder, fi.FullName, out var rel)) continue;
+                seen.Add(rel);
                 if (IsExcluded(rel)) continue;
                 try
                 {
-                    var fi = new FileInfo(path);
-                    var rec = _db.GetFile(folder.Id, rel);
-                    if (rec == null)
+                    if (!known.TryGetValue(rel, out var rec))
                     {
-                        rec = new FileRecord { FolderId = folder.Id, RelPath = rel, State = FileState.New, Size = fi.Length, LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks, PendingSnapshot = true };
-                        _db.UpsertFile(rec);
+                        inserts.Add(new FileRecord { FolderId = folder.Id, RelPath = rel, State = FileState.New, Size = fi.Length, LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks, PendingSnapshot = true });
+                        work.Add((fi.FullName, rel, "initial"));
                     }
-                    if (rec.LastSnapshotHash == null || rec.PendingSnapshot || rec.State == FileState.DeletedLocal)
-                    {
-                        var reasonNow = rec.LastSnapshotHash == null ? "initial" : "change";
-                        EnqueueUpload(() => ProcessFileAsync(folder, path, rel, reasonNow, false));
-                    }
+                    else if (rec.LastSnapshotHash == null || rec.PendingSnapshot || rec.State == FileState.DeletedLocal)
+                        work.Add((fi.FullName, rel, rec.LastSnapshotHash == null ? "initial" : "change"));
                     else if (fi.LastWriteTimeUtc.Ticks != rec.LastWriteUtcTicks || fi.Length != rec.Size)
-                    {
-                        EnqueueUpload(() => ProcessFileAsync(folder, path, rel, "change", false));
-                    }
+                        work.Add((fi.FullName, rel, "change"));
                 }
                 catch (Exception ex) { Logger.Warn($"Scan file error '{rel}': {ex.Message}"); }
             }
 
-            foreach (var rec in _db.ListFiles(folder.Id, 100000))
+            // Pass 2: one transaction for all new rows, then hand the work to the upload pool.
+            _db.UpsertFilesBatch(inserts);
+            Logger.Info($"Scan '{folder.LocalPath}': {seen.Count} files, {inserts.Count} new, {work.Count} to process");
+            foreach (var (path, rel, reason) in work)
             {
-                var full = Path.Combine(folder.LocalPath, rec.RelPath);
-                if (!File.Exists(full) && rec.State != FileState.DeletedLocal)
+                var p = path; var r = rel; var why = reason;
+                EnqueueUpload(() => ProcessFileAsync(folder, p, r, why, false));
+            }
+
+            if (!st.Complete || _cts.IsCancellationRequested)
+            {
+                Logger.Info($"Scan of '{folder.LocalPath}' was incomplete; not marking missing files as deleted");
+                return;
+            }
+
+            var live = known.Values.Where(r => r.State != FileState.DeletedLocal && r.State != FileState.Ignored).ToList();
+            var missing = live.Where(r => !seen.Contains(r.RelPath) && !File.Exists(Path.Combine(folder.LocalPath, r.RelPath))).ToList();
+
+            // A sudden disappearance of most of a large folder looks like a wrong/empty mount or a
+            // restore in progress, not 80% of files being deleted at once. Don't start the delete clock.
+            if (missing.Count >= 25 && missing.Count >= live.Count * 0.8)
+            {
+                var warnedRecently = _massWarned.TryGetValue(folder.Id, out var lastWarn) && DateTime.UtcNow - lastWarn < TimeSpan.FromHours(1);
+                if (!warnedRecently)
                 {
-                    _db.MarkDeleted(rec.Id);
-                    _db.AddActivity("info", "Local file missing (kept in MEGA)", rec.RelPath);
-                    Logger.Info($"Marked missing as deleted-local (kept): {rec.RelPath}");
+                    _massWarned[folder.Id] = DateTime.UtcNow;
+                    _db.AddActivity("warn", $"{missing.Count} of {live.Count} backed-up files are missing locally. Not treating them as deleted; check the drive or folder.", folder.LocalPath);
                 }
+                Logger.Warn($"Mass-missing guard tripped for '{folder.LocalPath}' ({missing.Count}/{live.Count})");
+                return;
+            }
+
+            foreach (var rec in missing)
+            {
+                _db.MarkDeleted(rec.Id);
+                _db.AddActivity("info", "Local file missing (kept in MEGA)", rec.RelPath);
+                Logger.Info($"Marked missing as deleted-local (kept): {rec.RelPath}");
             }
         }
         catch (Exception ex) { Logger.Error("Scan failed", ex); }
@@ -705,8 +1037,9 @@ public sealed class SyncEngine : IDisposable
     public void Dispose()
     {
         try { _cts.Cancel(); } catch { }
-        foreach (var w in _watchers) { try { w.Dispose(); } catch { } }
+        lock (_watchLock) { foreach (var w in _watchers) { try { w.Dispose(); } catch { } } _watchers.Clear(); }
         foreach (var t in _debounceTimers.Values) { try { t.Dispose(); } catch { } }
+        foreach (var t in _rescanTimers.Values) { try { t.Dispose(); } catch { } }
         _uploadSem.Dispose();
         _cts.Dispose();
     }

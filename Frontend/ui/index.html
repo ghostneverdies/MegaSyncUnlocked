@@ -92,8 +92,7 @@
 
           <div class="banner" id="sessionBanner" hidden>
             <span class="banner-glyph glyph">&#xE7BA;</span>
-            <span class="banner-text">Your MEGA session ended (you may have signed out on mega.io). Backups are paused
-              until you sign in again.</span>
+            <span class="banner-text">Your session has expired. Backups are paused until you log in again.</span>
             <button class="btn secondary" id="btnSessionSignIn">Sign in</button>
           </div>
 
@@ -329,6 +328,29 @@
                 </label>
               </div>
             </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Backup &amp; migration</h2>
+                  <p class="panel-sub">Move your backup list and file history to another PC. The exported file never
+                    contains your MEGA password or session; you sign in again on the new PC.</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <div class="field field-full">
+                  <div style="display:flex;gap:10px;flex-wrap:wrap">
+                    <button class="btn secondary" id="btnExportDb"><span class="glyph">&#xE898;</span><span>Export
+                        database&hellip;</span></button>
+                    <button class="btn secondary" id="btnImportDb"><span class="glyph">&#xE896;</span><span>Import
+                        database&hellip;</span></button>
+                  </div>
+                  <span class="field-help">Import replaces this PC's backup list and history and restarts the app.
+                    Folders that don't exist on this PC are kept but paused: use &ldquo;Relocate folder&rdquo; in
+                    Files to link them or download them from MEGA.</span>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div class="pane" data-pane="files" hidden>
@@ -363,6 +385,16 @@
                   <span class="field-label">Remote root folder</span>
                   <input id="setRemoteRoot" class="input" type="text" />
                   <span class="field-help">Where backups are stored in MEGA.</span>
+                </label>
+                <label class="toggle-field">
+                  <input id="setKeepCurrentCopy" type="checkbox" class="toggle-input" />
+                  <span class="toggle-ui"></span>
+                  <span class="toggle-text">
+                    <span class="field-label">Keep a browsable current copy in MEGA</span>
+                    <span class="field-help">Every change is always saved as a version. This extra plain copy lets you
+                      browse files on mega.io but doubles uploads and storage. Turn it off for faster backups of many
+                      small files.</span>
+                  </span>
                 </label>
                 <label class="toggle-field">
                   <input id="setBackupExeDll" type="checkbox" class="toggle-input" />
@@ -407,8 +439,8 @@
               <div class="form-grid">
                 <label class="field">
                   <span class="field-label">Max concurrent uploads</span>
-                  <input id="setConcurrency" class="input" type="number" min="1" max="8" />
-                  <span class="field-help">Higher values use more bandwidth but finish bursts faster.</span>
+                  <input id="setConcurrency" class="input" type="number" min="1" max="16" />
+                  <span class="field-help">Files uploaded at the same time. Applies immediately. If MEGA starts answering with errors, lower it.</span>
                 </label>
               </div>
             </div>
@@ -424,6 +456,12 @@
               <p class="lede">Sign in with your MEGA email and password, or use a session token. Credentials are
                 protected with Windows DPAPI.</p>
             </div>
+          </div>
+
+          <div class="banner" id="acctExpiredNote" hidden>
+            <span class="banner-glyph glyph">&#xE7BA;</span>
+            <span class="banner-text"><strong>Your session has expired.</strong> Log in again to resume your
+              backups. Nothing is lost: changes made meanwhile are uploaded once you are signed in.</span>
           </div>
 
           <div id="accountSignedOut">
@@ -460,6 +498,12 @@
                 </label>
                 <button class="btn secondary" id="btnLoginSession"><span class="glyph">&#xE8D7;</span><span>Use
                     session</span></button>
+              </div>
+
+              <div class="signin-form" style="margin-top:14px">
+                <span class="field-help">Moving from another PC?</span>
+                <button class="btn secondary" id="btnImportDbAccount"><span class="glyph">&#xE896;</span><span>Import
+                    database&hellip;</span></button>
               </div>
             </div>
           </div>

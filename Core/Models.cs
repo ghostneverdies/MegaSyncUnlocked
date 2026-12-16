@@ -70,6 +70,8 @@ public sealed class AppSettings
     public int RecentVersionsPerDay { get; set; } = 20;
     public int DailyRetentionDays { get; set; } = 30;
     public int MaxConcurrentUploads { get; set; } = 2;
+    /// <summary>Also keep a plain, browsable copy of each file in MEGA. Turning it off halves uploads and storage.</summary>
+    public bool KeepCurrentCopy { get; set; } = true;
     public string RemoteRoot { get; set; } = "/Apps/MegaSyncUnlocked";
     public string[] ExcludeFolders { get; set; } = DefaultExcludeFolders;
     public string[] ExcludePatterns { get; set; } = DefaultExcludePatterns;
@@ -100,6 +102,7 @@ public sealed class StatusDto
     public SyncStatus Status { get; set; }
     public string StatusText { get; set; } = "Idle";
     public string? AccountEmail { get; set; }
+    public string? SavedEmail { get; set; }
     public bool SignedIn { get; set; }
     public bool SessionExpired { get; set; }
     public int PendingCount { get; set; }

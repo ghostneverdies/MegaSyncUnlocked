@@ -95,6 +95,79 @@ INSERT OR IGNORE INTO auth(id,email,password_protected,session_protected) VALUES
             }
     }
 
+    public string? GetKv(string key)
+    {
+        lock (_lock)
+            using (var c = Open())
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT value FROM settings_kv WHERE key=@k";
+                cmd.Parameters.AddWithValue("@k", key);
+                return cmd.ExecuteScalar() as string;
+            }
+    }
+
+    public void SetKv(string key, string value)
+    {
+        lock (_lock)
+            using (var c = Open())
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "INSERT INTO settings_kv(key,value) VALUES(@k,@v) ON CONFLICT(key) DO UPDATE SET value=@v";
+                cmd.Parameters.AddWithValue("@k", key);
+                cmd.Parameters.AddWithValue("@v", value);
+                cmd.ExecuteNonQuery();
+            }
+    }
+
+    public void DeleteKv(string key)
+    {
+        lock (_lock)
+            using (var c = Open())
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "DELETE FROM settings_kv WHERE key=@k";
+                cmd.Parameters.AddWithValue("@k", key);
+                cmd.ExecuteNonQuery();
+            }
+    }
+
+    /// <summary>Writes a consistent single-file copy of the live database (safe while the app is running).</summary>
+    public void ExportSnapshot(string destPath)
+    {
+        lock (_lock)
+            using (var c = Open())
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "VACUUM INTO '" + destPath.Replace("'", "''") + "'";
+                cmd.ExecuteNonQuery();
+            }
+    }
+
+    public WatchedFolder? GetFolder(long id) => GetFolders().FirstOrDefault(f => f.Id == id);
+
+    /// <summary>Points a backed-up folder at a new local path and re-enables it. File history is kept.</summary>
+    public void RelinkFolder(long id, string newPath)
+    {
+        lock (_lock)
+            using (var c = Open())
+            {
+                using (var chk = c.CreateCommand())
+                {
+                    chk.CommandText = "SELECT COUNT(*) FROM watched_folders WHERE lower(local_path)=lower(@p) AND id<>@id";
+                    chk.Parameters.AddWithValue("@p", newPath);
+                    chk.Parameters.AddWithValue("@id", id);
+                    if (Convert.ToInt32(chk.ExecuteScalar()) > 0)
+                        throw new InvalidOperationException("That folder is already in your backup list.");
+                }
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "UPDATE watched_folders SET local_path=@p, enabled=1 WHERE id=@id";
+                cmd.Parameters.AddWithValue("@p", newPath);
+                cmd.Parameters.AddWithValue("@id", id);
+                cmd.ExecuteNonQuery();
+            }
+    }
+
     public AppSettings LoadSettings()
     {
         lock (_lock)
@@ -292,6 +365,111 @@ SELECT * FROM files WHERE folder_id=@folder AND rel_path=@rel;";
                 using var r = cmd.ExecuteReader();
                 r.Read();
                 return ReadFile(r);
+            }
+    }
+
+    /// <summary>Inserts/updates many file rows in a single transaction (used by folder scans).</summary>
+    public void UpsertFilesBatch(IReadOnlyCollection<FileRecord> files)
+    {
+        if (files.Count == 0) return;
+        lock (_lock)
+            using (var c = Open())
+            using (var tx = c.BeginTransaction())
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
+INSERT INTO files(folder_id,rel_path,state,size,last_write_utc,last_hash,last_snapshot_hash,last_snapshot_utc,next_snapshot_allowed_utc,pending_snapshot,remote_current_node_id,deleted_local_utc,updated_utc)
+VALUES(@folder,@rel,@state,@size,@lw,@hash,@shash,@ssutc,@next,@pending,@remote,@del,@upd)
+ON CONFLICT(folder_id,rel_path) DO UPDATE SET
+ state=excluded.state,size=excluded.size,last_write_utc=excluded.last_write_utc,last_hash=excluded.last_hash,
+ last_snapshot_hash=excluded.last_snapshot_hash,last_snapshot_utc=excluded.last_snapshot_utc,next_snapshot_allowed_utc=excluded.next_snapshot_allowed_utc,
+ pending_snapshot=excluded.pending_snapshot,remote_current_node_id=excluded.remote_current_node_id,deleted_local_utc=excluded.deleted_local_utc,updated_utc=excluded.updated_utc;";
+                foreach (var f in files)
+                {
+                    cmd.Parameters.Clear();
+                    BindFile(cmd, f);
+                    cmd.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
+    }
+
+    /// <summary>Adds the version and updates the file row in one transaction so a crash can't leave them out of step.</summary>
+    public FileRecord RecordSnapshot(VersionRecord v, FileRecord f)
+    {
+        lock (_lock)
+            using (var c = Open())
+            using (var tx = c.BeginTransaction())
+            {
+                FileRecord saved;
+                using (var cmd = c.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = @"
+INSERT INTO files(folder_id,rel_path,state,size,last_write_utc,last_hash,last_snapshot_hash,last_snapshot_utc,next_snapshot_allowed_utc,pending_snapshot,remote_current_node_id,deleted_local_utc,updated_utc)
+VALUES(@folder,@rel,@state,@size,@lw,@hash,@shash,@ssutc,@next,@pending,@remote,@del,@upd)
+ON CONFLICT(folder_id,rel_path) DO UPDATE SET
+ state=excluded.state,size=excluded.size,last_write_utc=excluded.last_write_utc,last_hash=excluded.last_hash,
+ last_snapshot_hash=excluded.last_snapshot_hash,last_snapshot_utc=excluded.last_snapshot_utc,next_snapshot_allowed_utc=excluded.next_snapshot_allowed_utc,
+ pending_snapshot=excluded.pending_snapshot,remote_current_node_id=excluded.remote_current_node_id,deleted_local_utc=excluded.deleted_local_utc,updated_utc=excluded.updated_utc;
+SELECT * FROM files WHERE folder_id=@folder AND rel_path=@rel;";
+                    BindFile(cmd, f);
+                    using var r = cmd.ExecuteReader();
+                    r.Read();
+                    saved = ReadFile(r);
+                }
+                using (var cmd = c.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = @"INSERT INTO versions(file_id,created_utc,hash,size,remote_node_id,remote_path,reason,is_daily_checkpoint)
+VALUES(@fid,@c,@h,@s,@nid,@rp,@reason,@daily)";
+                    cmd.Parameters.AddWithValue("@fid", saved.Id);
+                    cmd.Parameters.AddWithValue("@c", v.CreatedUtc.ToString("o"));
+                    cmd.Parameters.AddWithValue("@h", v.Hash);
+                    cmd.Parameters.AddWithValue("@s", v.Size);
+                    cmd.Parameters.AddWithValue("@nid", v.RemoteNodeId);
+                    cmd.Parameters.AddWithValue("@rp", v.RemotePath);
+                    cmd.Parameters.AddWithValue("@reason", v.Reason);
+                    cmd.Parameters.AddWithValue("@daily", v.IsDailyCheckpoint ? 1 : 0);
+                    cmd.ExecuteNonQuery();
+                }
+                tx.Commit();
+                return saved;
+            }
+    }
+
+    /// <summary>Marks every tracked file under a removed/renamed directory as deleted locally (kept in MEGA).</summary>
+    public int MarkDeletedByPrefix(long folderId, string relDir)
+    {
+        var dir = relDir.TrimEnd('\\', '/');
+        if (dir.Length == 0) return 0;
+        lock (_lock)
+            using (var c = Open())
+            using (var cmd = c.CreateCommand())
+            {
+                var now = DateTime.UtcNow.ToString("o");
+                cmd.CommandText = @"UPDATE files SET state=@s, deleted_local_utc=@d, updated_utc=@d
+WHERE folder_id=@f AND state<>@s AND state<>'Ignored'
+  AND (lower(substr(rel_path,1,@n)) = lower(@p1) OR lower(substr(rel_path,1,@n)) = lower(@p2))";
+                cmd.Parameters.AddWithValue("@s", FileState.DeletedLocal.ToString());
+                cmd.Parameters.AddWithValue("@d", now);
+                cmd.Parameters.AddWithValue("@f", folderId);
+                cmd.Parameters.AddWithValue("@n", dir.Length + 1);
+                cmd.Parameters.AddWithValue("@p1", dir + "\\");
+                cmd.Parameters.AddWithValue("@p2", dir + "/");
+                return cmd.ExecuteNonQuery();
+            }
+    }
+
+    public string? LoadAuthEmail()
+    {
+        lock (_lock)
+            using (var c = Open())
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT email FROM auth WHERE id=1";
+                return cmd.ExecuteScalar() as string;
             }
     }
 
@@ -602,4 +780,3 @@ VALUES(@fid,@c,@h,@s,@nid,@rp,@reason,@daily)";
         };
     }
 }
-

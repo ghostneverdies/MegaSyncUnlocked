@@ -67,6 +67,17 @@ Each release also lists a `SHA256SUMS.txt` file if you want to verify the downlo
 
 Everything is stored under `/Apps/MegaSyncUnlocked` on your MEGA account. The folder name can be changed in Settings.
 
+## Moving to another PC
+
+Your backup list and version history live in a local database. You can carry it to a new PC:
+
+1. On the old PC, open **Settings > General > Backup & migration** and choose **Export database...**. Save the `.db` file somewhere you can reach from the new PC. It contains your file list, history and settings, but never your MEGA password or session, so you sign in again on the new PC.
+2. On the new PC, install MegaSyncUnlocked and choose **Import database...** (in the same place, or on the Account page before you sign in). The app asks for confirmation, saves a copy of the current database under `backups/` in its data folder, and restarts.
+3. Sign in to the same MEGA account.
+4. Folders whose path does not exist (or is empty) on the new PC are kept but paused, and are marked "Not linked on this PC". Open the folder's menu and choose **Relocate folder...**. If you pick an empty folder, the app can download the latest version of every file from MEGA into it first, then start backing it up. Folders that already exist with files at the same path resume normally.
+
+Importing replaces the backup list and history on that PC.
+
 ## How versioning works
 
 1. A file changes on disk.

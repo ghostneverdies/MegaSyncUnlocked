@@ -304,6 +304,19 @@ public partial class MainWindow : Window
                 return _engine.GetStatus();
             case "app.saveSettings":
                 return SaveSettings(msg);
+            case "app.exportDb":
+                return await ExportDbAsync();
+            case "app.importDb":
+                return await ImportDbAsync();
+            case "app.importNotice":
+                {
+                    var raw = _db.GetKv(DbTransfer.NoticeKey);
+                    if (string.IsNullOrWhiteSpace(raw)) return null;
+                    _db.DeleteKv(DbTransfer.NoticeKey);
+                    return JObject.Parse(raw);
+                }
+            case "app.relocateFolder":
+                return await RelocateFolderAsync((long)msg["id"]!);
             case "app.openPath":
                 OpenPath((string?)msg["path"]);
                 return null;
@@ -318,6 +331,132 @@ public partial class MainWindow : Window
     }
 
     private void Need() { if (!_mega.IsLoggedIn) throw new InvalidOperationException("Sign in to MEGA first."); }
+
+    private async Task<object> ExportDbAsync()
+    {
+        string? picked = null;
+        Dispatcher.Invoke(() =>
+        {
+            var dlg = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = "Export MegaSyncUnlocked database",
+                Filter = "MegaSyncUnlocked database (*.db)|*.db",
+                DefaultExt = ".db",
+                FileName = $"MegaSyncUnlocked-{DateTime.Now:yyyyMMdd-HHmm}.db",
+                OverwritePrompt = true
+            };
+            if (dlg.ShowDialog(this) == true) picked = dlg.FileName;
+        });
+        if (string.IsNullOrWhiteSpace(picked)) return new { cancelled = true };
+
+        var summary = await Task.Run(() => DbTransfer.Export(_db, picked!));
+        _db.AddActivity("info", "Database exported", picked);
+        Logger.Info($"Database exported to '{picked}'");
+        return new { ok = true, path = picked, folders = summary.Folders, files = summary.Files, versions = summary.Versions };
+    }
+
+    private async Task<object> ImportDbAsync()
+    {
+        string? picked = null;
+        Dispatcher.Invoke(() =>
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Import MegaSyncUnlocked database",
+                Filter = "MegaSyncUnlocked database (*.db)|*.db|All files (*.*)|*.*",
+                CheckFileExists = true
+            };
+            if (dlg.ShowDialog(this) == true) picked = dlg.FileName;
+        });
+        if (string.IsNullOrWhiteSpace(picked)) return new { cancelled = true };
+
+        var summary = await Task.Run(() => DbTransfer.StageImport(picked!));
+
+        var origin = string.IsNullOrWhiteSpace(summary.SourceMachine) ? "" : $" exported from {summary.SourceMachine}";
+        var text =
+            $"Import the database{origin}?\n\n" +
+            $"It contains {summary.Folders} folder(s), {summary.Files} file(s) and {summary.Versions} version(s)." +
+            (string.IsNullOrWhiteSpace(summary.Email) ? "" : $"\nMEGA account: {summary.Email}") +
+            "\n\nThis REPLACES the backup list and history on this PC. A copy of the current database is saved first. " +
+            "You will need to sign in to MEGA again, and MegaSyncUnlocked will restart now.";
+        var answer = MessageBoxResult.No;
+        Dispatcher.Invoke(() => answer = MessageBox.Show(this, text, "Import database", MessageBoxButton.YesNo, MessageBoxImage.Warning));
+        if (answer != MessageBoxResult.Yes)
+        {
+            DbTransfer.CancelPending();
+            return new { cancelled = true };
+        }
+
+        Logger.Info($"Database import staged from '{picked}'; restarting");
+        _ = Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (Application.Current is App app) app.RestartApp();
+        }), System.Windows.Threading.DispatcherPriority.Background);
+        return new { ok = true, restarting = true };
+    }
+
+    private async Task<object?> RelocateFolderAsync(long id)
+    {
+        var folder = _db.GetFolder(id) ?? throw new InvalidOperationException("Folder not found.");
+        var counts = _db.FolderCounts(id);
+
+        string? picked = null;
+        Dispatcher.Invoke(() =>
+        {
+            var dlg = new Microsoft.Win32.OpenFolderDialog { Title = $"Select the folder on this PC for \"{folder.LocalPath}\"" };
+            if (dlg.ShowDialog(this) == true) picked = dlg.FolderName;
+        });
+        if (string.IsNullOrWhiteSpace(picked)) return new { cancelled = true };
+
+        bool hasContent;
+        try { hasContent = Directory.Exists(picked) && Directory.EnumerateFileSystemEntries(picked!).Any(); }
+        catch { hasContent = false; }
+
+        var download = false;
+        if (!hasContent && counts.files > 0)
+        {
+            Need();
+            var answer = MessageBoxResult.No;
+            Dispatcher.Invoke(() => answer = MessageBox.Show(this,
+                $"\"{picked}\" is empty.\n\nDownload the {counts.files} backed-up file(s) from MEGA into it, then start backing it up?\n\n" +
+                "Large backups can take a long time. Progress appears in the Activity list.",
+                "Relocate folder", MessageBoxButton.YesNo, MessageBoxImage.Question));
+            if (answer != MessageBoxResult.Yes) return new { cancelled = true };
+            download = true;
+        }
+        else if (hasContent && counts.files > 0)
+        {
+            var answer = MessageBoxResult.No;
+            Dispatcher.Invoke(() => answer = MessageBox.Show(this,
+                $"Link this backup to \"{picked}\"?\n\nFiles that exist in the backup but not in this folder are treated as deleted locally " +
+                $"and kept in MEGA for {_settings.RecycleDays} day(s) before they are removed (see Recycle bin).",
+                "Relocate folder", MessageBoxButton.YesNo, MessageBoxImage.Warning));
+            if (answer != MessageBoxResult.Yes) return new { cancelled = true };
+        }
+
+        var target = picked!;
+        if (download)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await _engine.RelocateFolderAsync(id, target, true);
+                    _bridge?.SendEvent("toast", new { message = "Download finished. Folder linked and backing up.", kind = "success" });
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error("Relocate (download) failed", ex);
+                    _db.AddActivity("error", "Relocate failed: " + ex.Message, target);
+                    _bridge?.SendEvent("toast", new { message = ex.Message, kind = "error" });
+                }
+            });
+            return new { ok = true, started = true, status = _engine.GetStatus() };
+        }
+
+        await _engine.RelocateFolderAsync(id, target, false);
+        return new { ok = true, started = false, status = _engine.GetStatus() };
+    }
 
     private object? PickFolder()
     {
@@ -343,6 +482,7 @@ public partial class MainWindow : Window
             _db.SaveAuth(email, password, session);
         });
         try { _mega.RefreshQuota(); } catch { }
+        _engine.NotifySignedIn();
         _db.AddActivity("info", "Signed in to MEGA");
         Logger.Info("MEGA login OK");
         return _engine.GetStatus();
@@ -356,6 +496,7 @@ public partial class MainWindow : Window
         Logger.Info("MEGA session login attempt");
         await Task.Run(() => _mega.LoginWithSession(session, string.IsNullOrWhiteSpace(email) ? null : email));
         _db.SaveAuth(string.IsNullOrWhiteSpace(email) ? null : email, null, session);
+        _engine.NotifySignedIn();
         _db.AddActivity("info", "Signed in to MEGA (session)");
         return _engine.GetStatus();
     }
@@ -683,7 +824,8 @@ public partial class MainWindow : Window
         _settings.SnapshotCooldownMinutes = Math.Clamp(s.SnapshotCooldownMinutes, 1, 1440);
         _settings.RecentVersionsPerDay = Math.Clamp(s.RecentVersionsPerDay, 1, 500);
         _settings.DailyRetentionDays = Math.Clamp(s.DailyRetentionDays, 1, 3650);
-        _settings.MaxConcurrentUploads = Math.Clamp(s.MaxConcurrentUploads, 1, 8);
+        _settings.MaxConcurrentUploads = Math.Clamp(s.MaxConcurrentUploads, 1, 16);
+        _settings.KeepCurrentCopy = s.KeepCurrentCopy;
         _settings.RemoteRoot = string.IsNullOrWhiteSpace(s.RemoteRoot) ? "/Apps/MegaSyncUnlocked" : s.RemoteRoot.Trim();
         _settings.ExcludeFolders = s.ExcludeFolders;
         _settings.ExcludePatterns = s.ExcludePatterns;
@@ -691,6 +833,7 @@ public partial class MainWindow : Window
         _settings.Paused = s.Paused;
         _db.SaveSettings(_settings);
         AppConfig.SaveSettings(_settings);
+        _engine.SetMaxConcurrentUploads(_settings.MaxConcurrentUploads);
         _db.AddActivity("info", "Settings saved");
         Logger.Info("Settings saved");
         return _engine.GetStatus();

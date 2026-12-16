@@ -45,7 +45,7 @@
   window.addEventListener('unhandledrejection', (e) => diag(`UI unhandled: ${(e.reason && e.reason.message) || e.reason}`));
 
 
-  function post(type, payload = {}) {
+  function post(type, payload = {}, timeoutMs = 30000) {
     if (!host) return Promise.reject(new Error('WebView2 host not available'));
     const id = 'm_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
     return new Promise((resolve, reject) => {
@@ -61,7 +61,7 @@
       setTimeout(() => {
         try { host.removeEventListener('message', handler); } catch { }
         reject(new Error('Request timed out'));
-      }, 30000);
+      }, timeoutMs);
     });
   }
 
@@ -184,7 +184,7 @@
     return st;
   }
 
-  function toast(message, kind = 'info') {
+  function toast(message, kind = 'info', ms = 3200) {
     const wrap = $('#toastWrap') || document.body;
     const el = document.createElement('div');
     el.className = 'toast ' + kind;
@@ -193,7 +193,7 @@
     setTimeout(() => {
       el.classList.add('out');
       setTimeout(() => el.remove(), 220);
-    }, 3200);
+    }, ms);
   }
 
 
@@ -299,9 +299,10 @@
 
     const expired = !!s.sessionExpired && !signed;
     if ($('#sessionBanner')) $('#sessionBanner').hidden = !expired;
+    if ($('#acctExpiredNote')) $('#acctExpiredNote').hidden = !expired;
     if (expired && !state.sessionNoticed) {
       state.sessionNoticed = true;
-      toast('Your MEGA session ended. Please sign in again.', 'error');
+      showSessionExpired(s);
     }
     if (!expired) state.sessionNoticed = false;
 
@@ -309,6 +310,18 @@
     renderActivity(s.recent || []);
     renderTransfers(s);
     if (!state.settingsLoaded) fillSettings(c);
+  }
+
+  // Session ended: go straight to the sign-in form, pre-filled with the saved email.
+  function showSessionExpired(s) {
+    setPage('account');
+    toast('Your session has expired. Please log in again.', 'error', 9000);
+    const em = $('#loginEmail');
+    if (em && !em.value && s && s.savedEmail) em.value = s.savedEmail;
+    setTimeout(() => {
+      const target = (em && em.value) ? $('#loginPassword') : em;
+      if (target) target.focus();
+    }, 250);
   }
 
   function refreshStatus() {
@@ -559,6 +572,7 @@
       const details = { folder: f, prefix: '', label: shortName(f.localPath), root: true };
       return xFolderItem({
         name: f.localPath, title: f.localPath, fileCount: f.fileCount, size: f.totalSize, modIso: f.lastSnapshotUtc,
+        sub: f.enabled === false ? 'Not linked on this PC \u2014 open \u22EF and choose \u201CRelocate folder\u201D' : undefined,
         details,
         onOpen: () => openFolder(f, '', [
           { label: 'All backups', prefix: null },
@@ -816,6 +830,7 @@
       addItem('clock', 'Rewind&hellip;', '', () => openVersions(target, 'rewind'));
       addItem('snap', 'Older versions', '', () => openVersions(target, 'versions'));
       addItem('refresh', 'Update / rescan', '', () => rescanFolder(target.folder));
+      if (isRoot) addItem('folder', 'Relocate folder&hellip;', '', () => relocateFolder(target.folder));
       if (isRoot) addItem('trash', 'Remove from backup', 'danger', () => removeFolder(target.folder));
     }
 
@@ -869,6 +884,56 @@
     } catch (e) {
       toast(e.message, 'error');
     }
+  }
+
+  const LONG_MS = 30 * 60 * 1000;
+
+  async function exportDbFlow() {
+    try {
+      const r = await post('app.exportDb', {}, LONG_MS);
+      if (!r || r.cancelled) return;
+      toast(`Exported ${r.files} file(s) and ${r.versions} version(s) to ${r.path}`, 'success', 7000);
+    } catch (e) {
+      toast(e.message, 'error', 7000);
+    }
+  }
+
+  async function importDbFlow() {
+    try {
+      const r = await post('app.importDb', {}, LONG_MS);
+      if (!r || r.cancelled) return;
+      if (r.restarting) toast('Database staged. Restarting\u2026', 'success', 7000);
+    } catch (e) {
+      toast(e.message, 'error', 7000);
+    }
+  }
+
+  async function relocateFolder(folder) {
+    try {
+      const r = await post('app.relocateFolder', { id: folder.id }, LONG_MS);
+      if (!r || r.cancelled) return;
+      if (r.status) applyStatus(r.status);
+      resetFilesRoot();
+      toast(r.started ? 'Downloading from MEGA in the background\u2026' : 'Folder linked', 'success', 5000);
+    } catch (e) {
+      toast(e.message, 'error', 7000);
+    }
+  }
+
+  async function showImportNotice() {
+    try {
+      const n = await post('app.importNotice');
+      if (!n) return;
+      if (n.kind === 'failed') {
+        toast('Database import failed: ' + (n.message || 'unknown error'), 'error', 10000);
+        return;
+      }
+      const who = n.email ? ` Sign in as ${maskEmail(n.email)} to continue.` : ' Sign in to MEGA to continue.';
+      const miss = (n.detached && n.detached.length)
+        ? ` ${n.detached.length} folder(s) are not on this PC: use \u201CRelocate folder\u201D in Files.` : '';
+      toast(`Database imported (${n.files} files, ${n.versions} versions).${who}${miss}`, 'success', 12000);
+      if (!(state.status && state.status.signedIn)) requestPage('account');
+    } catch { }
   }
 
   async function rescanFolder(folder) {
@@ -1263,6 +1328,7 @@
     set('setExcludeFolders', (s.excludeFolders || []).join(', '));
     set('setExcludePatterns', (s.excludePatterns || []).join(', '));
     check('setBackupExeDll', s.backupExeDll);
+    check('setKeepCurrentCopy', s.keepCurrentCopy !== false);
     check('setStartMinimized', s.startMinimized);
     check('setStartWithWindows', s.startWithWindows);
   }
@@ -1292,6 +1358,7 @@
       maxConcurrentUploads: num('setConcurrency', 2),
       remoteRoot: ($('#setRemoteRoot') || {}).value?.trim() || '/Apps/MegaSyncUnlocked',
       backupExeDll: checked('setBackupExeDll'),
+      keepCurrentCopy: checked('setKeepCurrentCopy'),
       startMinimized: checked('setStartMinimized'),
       startWithWindows: checked('setStartWithWindows'),
       excludeFolders: splitList(($('#setExcludeFolders') || {}).value),
@@ -1979,11 +2046,16 @@
     onEvent('status', applyStatus);
     onEvent('navigate', async (d) => {
       if (!d) return;
+      if (d.action === 'sessionExpired') { state.sessionNoticed = true; showSessionExpired(state.status); return; }
       if (d.page) await requestPage(d.page);
       if (d.action === 'addFolder') addFolderFlow();
     });
     on('#btnScanTransfers', 'click', () => post('app.scanNow').then((st) => { applyStatus(st); toast('Scan started', 'success'); }).catch(e => toast(e.message, 'error')));
 
+    on('#btnExportDb', 'click', exportDbFlow);
+    on('#btnImportDb', 'click', importDbFlow);
+    on('#btnImportDbAccount', 'click', importDbFlow);
+    onEvent('toast', (d) => { if (d && d.message) toast(d.message, d.kind || 'info', 8000); });
     on('#btnAddFolderTop', 'click', addFolderFlow);
     on('#btnAddFolderFiles', 'click', addFolderFlow);
     const sideButtonStamp = { 3: 0, 4: 0 };
@@ -2135,6 +2207,7 @@
     setupAccountPill();
     window.__confirmUnsavedClose = () => { handleCloseRequest(); };
     await refreshStatus();
+    showImportNotice();
     try {
       state.logPath = await post('app.getLogPath');
       setText($('#acctLog'), state.logPath || '-');

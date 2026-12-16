@@ -21,10 +21,13 @@ public partial class App : Application
     private Wpf.Ui.Controls.SymbolIcon? _trayStatusIcon;
     private System.Windows.Controls.TextBlock? _trayStatusText;
     private DispatcherTimer? _updateTimer;
+    private bool _startupDone;
+    private bool _sessionShowPending;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        WaitForPreviousInstance(e.Args);
         bool createdNew;
         _mutex = new Mutex(true, "MegaSyncUnlocked.SingleInstance", out createdNew);
         if (!createdNew)
@@ -41,8 +44,15 @@ public partial class App : Application
         {
             AppConfig.EnsureDirs();
             Logger.Info("App starting");
+            DbTransfer.ApplyPendingImport();
             _settings = AppConfig.LoadSettings();
             _db = new StateStore(AppConfig.DbPath);
+            var importError = DbTransfer.TakeStartupError();
+            if (importError != null)
+            {
+                _db.AddActivity("error", "Database import failed: " + importError);
+                _db.SetKv(DbTransfer.NoticeKey, new Newtonsoft.Json.Linq.JObject { ["kind"] = "failed", ["message"] = importError }.ToString(Newtonsoft.Json.Formatting.None));
+            }
             var dbSettings = _db.LoadSettings();
             if (dbSettings != null) _settings = dbSettings;
             if (!_settings.StartWithWindows && AppConfig.IsStartupRegistered())
@@ -52,6 +62,7 @@ public partial class App : Application
             }
             _mega = new MegaStore();
             _engine = new SyncEngine(_db, _mega, _settings);
+            _engine.SessionExpired += () => Dispatcher.BeginInvoke(new Action(ShowSessionExpired));
 
             _ = System.Threading.Tasks.Task.Run(() =>
             {
@@ -102,6 +113,9 @@ public partial class App : Application
                 _main.Hide();
             }
 
+            _startupDone = true;
+            if (_sessionShowPending) ShowSessionExpired();
+
             Logger.Info("App started");
         }
         catch (Exception ex)
@@ -110,6 +124,50 @@ public partial class App : Application
             MessageBox.Show("Startup failed: " + ex.Message, "MegaSyncUnlocked", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown();
         }
+    }
+
+    private static void WaitForPreviousInstance(string[] args)
+    {
+        try
+        {
+            foreach (var a in args)
+            {
+                if (!a.StartsWith("--wait-pid=", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!int.TryParse(a.Substring("--wait-pid=".Length), out var pid)) continue;
+                using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                proc.WaitForExit(30000);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>Starts a fresh instance (which waits for this one to exit) and quits.</summary>
+    public void RestartApp()
+    {
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(exe))
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = exe,
+                    Arguments = $"--wait-pid={Environment.ProcessId}",
+                    UseShellExecute = false
+                });
+            }
+        }
+        catch (Exception ex) { Logger.Error("Restart failed", ex); }
+        Quit();
+    }
+
+    /// <summary>MEGA session is gone: bring the app up on the sign-in page so backups can resume.</summary>
+    private void ShowSessionExpired()
+    {
+        if (!_startupDone || _main == null) { _sessionShowPending = true; return; }
+        _sessionShowPending = false;
+        try { _main.ShowFromTray("account", "sessionExpired"); }
+        catch (Exception ex) { Logger.Warn("ShowSessionExpired failed: " + ex.Message); }
     }
 
     private static bool IsWebView2Available()
@@ -320,6 +378,7 @@ public partial class App : Application
         try { _main?.AllowClose(); _main?.Close(); } catch { }
         try { _popup?.Close(); } catch { }
         try { _mutex?.ReleaseMutex(); } catch { }
+        try { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); } catch { }
         Shutdown();
     }
 

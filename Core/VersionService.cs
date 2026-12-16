@@ -2,6 +2,11 @@
 
 namespace MegaSyncUnlocked.Core;
 
+public sealed class FileChangedDuringUploadException : IOException
+{
+    public FileChangedDuringUploadException(string rel) : base($"'{rel}' changed while it was being uploaded.") { }
+}
+
 public sealed class VersionService
 {
     private readonly StateStore _db;
@@ -38,57 +43,75 @@ public sealed class VersionService
         return $"{utc:yyyy-MM-ddTHH-mm-ssZ}__{HashUtil.ShortHash(hash)}__{safe}";
     }
 
-    public VersionRecord CreateSnapshot(WatchedFolder folder, FileRecord file, string localFullPath, string reason)
+    public VersionRecord CreateSnapshot(WatchedFolder folder, FileRecord file, string localFullPath, string reason, string? knownHash = null, long knownLen = 0, DateTime knownWriteUtc = default)
     {
         Logger.Debug($"CreateSnapshot start rel='{file.RelPath}' reason={reason}");
         if (!_mega.IsLoggedIn) throw new InvalidOperationException("Not signed in to MEGA.");
-        var hash = HashUtil.Sha256File(localFullPath);
-        var fi = new FileInfo(localFullPath);
+
+        var before = new FileInfo(localFullPath);
+        var lenBefore = before.Length;
+        var writeBefore = before.LastWriteTimeUtc;
+        // Reuse the hash the caller already computed if the file is provably unchanged since then.
+        var hash = (knownHash != null && knownLen == lenBefore && knownWriteUtc == writeBefore) ? knownHash : HashUtil.Sha256File(localFullPath);
         var now = DateTime.UtcNow;
 
         bool isDaily = reason == "daily";
-        if (!isDaily)
+        if (!isDaily && file.Id != 0)
         {
             var versions = _db.ListVersions(file.Id, 200);
-            var hasToday = versions.Any(v => v.CreatedUtc.Date == now.Date && v.IsDailyCheckpoint);
-            var anyToday = versions.Any(v => v.CreatedUtc.Date == now.Date);
-            if (!anyToday) isDaily = true;
+            if (!versions.Any(v => v.CreatedUtc.Date == now.Date)) isDaily = true;
         }
+        else if (!isDaily) isDaily = true;
 
         var historyDir = RemoteHistoryDir(folder.RemoteRoot, file.RelPath);
         var versionName = MakeVersionName(now, hash, Path.GetFileName(file.RelPath));
         Logger.Debug($"Uploading history version to '{historyDir}' as '{versionName}'");
-        var historyNode = _mega.UploadFile(localFullPath, historyDir, versionName);
+        var historyNode = _mega.UploadFile(localFullPath, historyDir, versionName, replaceExisting: false);
 
-        var currentDir = RemoteCurrentDir(folder.RemoteRoot, file.RelPath);
-        var currentName = SanitizeName(Path.GetFileName(file.RelPath));
-        Logger.Debug($"Uploading current copy to '{currentDir}' as '{currentName}'");
-        var currentNode = _mega.UploadFile(localFullPath, currentDir, currentName);
+        // If the file was written to while it uploaded, what is in MEGA may not match the hash we
+        // computed. Throw the upload away and let the caller retry once the file settles.
+        var after = new FileInfo(localFullPath);
+        if (!after.Exists || after.Length != lenBefore || after.LastWriteTimeUtc != writeBefore)
+        {
+            try { _mega.DeleteNode(historyNode.Id, true); } catch (Exception ex) { Logger.Warn("Cleanup of changed upload failed: " + ex.Message); }
+            throw new FileChangedDuringUploadException(file.RelPath);
+        }
+
+        string? currentNodeId = null;
+        if (_settings.KeepCurrentCopy)
+        {
+            var currentDir = RemoteCurrentDir(folder.RemoteRoot, file.RelPath);
+            var currentName = SanitizeName(Path.GetFileName(file.RelPath));
+            Logger.Debug($"Uploading current copy to '{currentDir}' as '{currentName}'");
+            currentNodeId = _mega.UploadFile(localFullPath, currentDir, currentName).Id;
+        }
 
         var v = new VersionRecord
         {
             FileId = file.Id,
             CreatedUtc = now,
             Hash = hash,
-            Size = fi.Length,
+            Size = lenBefore,
             RemoteNodeId = historyNode.Id,
             RemotePath = historyDir + "/" + versionName,
             Reason = reason,
             IsDailyCheckpoint = isDaily
         };
-        _db.AddVersion(v);
 
         file.LastHash = hash;
         file.LastSnapshotHash = hash;
         file.LastSnapshotUtc = now;
         file.NextSnapshotAllowedUtc = now.AddMinutes(_settings.SnapshotCooldownMinutes);
         file.PendingSnapshot = false;
-        file.Size = fi.Length;
-        file.LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks;
+        file.Size = lenBefore;
+        file.LastWriteUtcTicks = writeBefore.Ticks;
         file.State = FileState.Synced;
-        file.RemoteCurrentNodeId = currentNode.Id;
+        file.RemoteCurrentNodeId = currentNodeId ?? file.RemoteCurrentNodeId;
         file.DeletedLocalUtc = null;
-        _db.UpsertFile(file);
+
+        var saved = _db.RecordSnapshot(v, file);
+        file.Id = saved.Id;
+        v.FileId = saved.Id;
         _db.AddActivity("info", $"Snapshot saved ({reason})", file.RelPath);
         Logger.Info($"Snapshot OK '{file.RelPath}' hash={HashUtil.ShortHash(hash)} reason={reason}");
         return v;
