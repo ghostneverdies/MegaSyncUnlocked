@@ -72,7 +72,7 @@ fn main() {
         }
     };
 
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .manage(app_state)
         .setup(|app| {
             let state = app.state::<AppState>();
@@ -165,7 +165,7 @@ fn report_startup_error(detail: &str) {
             "WebView2 Runtime Missing",
             format!(
                 "This application requires the Microsoft Edge WebView2 Runtime to run.\n\n\
-                 Click OK to open the official Microsoft download page, or Cancel to exit.\n\n\
+                 Download WebView2 to open the Microsoft download page, or click Exit to quit.\n\n\
                  Technical details: {}",
                 detail
             ),
@@ -198,6 +198,8 @@ fn report_startup_error(detail: &str) {
 fn report_startup_error(detail: &str) {
     eprintln!("MegaSyncUnlocked failed to start: {}", detail);
 }
+
+
 
 fn wait_for_previous_instance() {
     for arg in std::env::args() {
