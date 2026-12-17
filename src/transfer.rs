@@ -128,6 +128,11 @@ impl TransferTracker {
     pub fn active_count(&self) -> usize {
         self.items.iter().filter(|t| t.state == "active").count()
     }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.last_raise = None;
+    }
 }
 
 pub type SharedTransfers = std::sync::Arc<Mutex<TransferTracker>>;

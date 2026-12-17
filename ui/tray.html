@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark">
+  <title>MegaSyncUnlocked menu</title>
+  <style>
+    :root {
+      --menu-bg: rgba(18, 20, 26, .973);
+      --menu-border: rgba(255, 255, 255, .165);
+      --menu-fg: #f2f5f7;
+      --menu-muted: #a8b3be;
+      --menu-hover: rgba(255, 255, 255, .122);
+      --sep: rgba(255, 255, 255, .122);
+      --error: #ff9a9a;
+      --paused: #a8b3be;
+      --syncing: #ff6b70;
+      --warning: #f2c46d;
+      --idle: #7bd88f;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      height: 100%;
+    }
+
+    body {
+      margin: 0;
+      padding: 6px;
+      background: transparent;
+      color: var(--menu-fg);
+      font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+      text-rendering: optimizeLegibility;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    .menu {
+      height: 100%;
+      padding: 4px;
+      background: var(--menu-bg);
+      border: 1px solid var(--menu-border);
+      border-radius: 8px;
+      animation: pop .14s cubic-bezier(.2, .8, .2, 1);
+    }
+
+    @keyframes pop {
+      from {
+        opacity: 0;
+        transform: translateY(5px) scale(.985);
+      }
+    }
+
+    .head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+    }
+
+    .appmark {
+      width: 22px;
+      height: 22px;
+      flex: 0 0 22px;
+      display: grid;
+      place-items: center;
+      border-radius: 5px;
+      background: #d9272e;
+      color: #fff;
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    .head-title {
+      min-width: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--menu-fg);
+    }
+
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 3px;
+      color: var(--menu-muted);
+      font-size: 12px;
+    }
+
+    .status-glyph {
+      font: 15px/1 "Segoe Fluent Icons", "Segoe MDL2 Assets";
+      color: var(--idle);
+      flex: 0 0 15px;
+    }
+
+    .status-text {
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sep {
+      height: 1px;
+      margin: 4px 6px;
+      background: var(--sep);
+    }
+
+    button.item {
+      width: 100%;
+      min-height: 38px;
+      display: grid;
+      grid-template-columns: 24px 1fr auto;
+      align-items: center;
+      column-gap: 6px;
+      padding: 10px 8px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--menu-fg);
+      font: inherit;
+      font-size: 13px;
+      text-align: left;
+      cursor: pointer;
+      transition: background .12s cubic-bezier(.2, .8, .2, 1);
+    }
+
+    button.item:hover:not(:disabled) {
+      background: var(--menu-hover);
+    }
+
+    button.item:active:not(:disabled) {
+      background: rgba(255, 255, 255, .17);
+    }
+
+    button.item:disabled {
+      opacity: .45;
+      cursor: default;
+    }
+
+    .glyph {
+      justify-self: center;
+      font: 14px/1 "Segoe Fluent Icons", "Segoe MDL2 Assets";
+      color: var(--menu-muted);
+    }
+
+    button.item.danger:hover:not(:disabled) {
+      background: #f2474d;
+      color: #fff;
+    }
+
+    button.item.danger:hover:not(:disabled) .glyph {
+      color: #fff;
+    }
+
+    .check {
+      width: 16px;
+      height: 16px;
+      display: grid;
+      place-items: center;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, .22);
+      color: transparent;
+      font: 11px/1 "Segoe Fluent Icons", "Segoe MDL2 Assets";
+    }
+
+    .check.on {
+      background: #f2474d;
+      border-color: #f2474d;
+      color: #fff;
+    }
+
+  </style>
+</head>
+
+<body>
+  <div class="menu">
+    <div class="head">
+      <div class="appmark" aria-hidden="true">M</div>
+      <div style="min-width:0">
+        <div class="head-title">MegaSyncUnlocked</div>
+        <div class="status-row">
+          <span class="status-glyph" id="statusGlyph">&#xE753;</span>
+          <span class="status-text" id="statusText">Sign in to MEGA</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="sep"></div>
+
+    <button class="item" id="open">
+      <span class="glyph" aria-hidden="true">&#xE8A7;</span>
+      <span>Open MegaSyncUnlocked</span>
+    </button>
+    <button class="item" id="pause" disabled>
+      <span class="glyph" id="pauseGlyph" aria-hidden="true">&#xE769;</span>
+      <span id="pauseLabel">Pause / Resume sync</span>
+    </button>
+    <button class="item" id="logs">
+      <span class="glyph" aria-hidden="true">&#xE9F9;</span>
+      <span>Open logs</span>
+    </button>
+    <button class="item" id="update">
+      <span class="glyph" aria-hidden="true">&#xE895;</span>
+      <span>Check for updates</span>
+    </button>
+    <button class="item" id="startup">
+      <span class="glyph" aria-hidden="true">&#xE7E8;</span>
+      <span>Start with Windows</span>
+      <span class="check" id="startupCheck" aria-hidden="true">&#xE73E;</span>
+    </button>
+
+    <div class="sep"></div>
+
+    <button class="item danger" id="quit">
+      <span class="glyph" aria-hidden="true">&#xE711;</span>
+      <span>Quit</span>
+    </button>
+  </div>
+
+  <script src="lockdown.js"></script>
+  <script>
+    (() => {
+      const tauri = window.__TAURI__ || {};
+      const core = tauri.core || tauri;
+      const events = tauri.event || {};
+      const command = (type) => String(type)
+        .replace(/\./g, '_')
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .toLowerCase();
+      const invoke = (type, payload = {}) => core.invoke
+        ? core.invoke(command(type), { payload: { ...payload, popup: true } })
+        : Promise.reject(new Error('Tauri host not available'));
+
+      const $ = id => document.getElementById(id);
+      const GLYPH = {
+        cloud: '&#xE753;',
+        sync: '&#xE895;',
+        pause: '&#xE769;',
+        error: '&#xE711;',
+        warn: '&#xE814;',
+        play: '&#xE768;'
+      };
+      const COLOR = {
+        ok: 'var(--idle)',
+        sync: 'var(--syncing)',
+        paused: 'var(--paused)',
+        error: 'var(--error)',
+        warn: 'var(--warning)'
+      };
+
+      let status = {};
+      let noteTimer = 0;
+
+      function note(text) {
+        clearTimeout(noteTimer);
+        if (!text) {
+          apply(status);
+          return;
+        }
+        $('statusText').textContent = text;
+        $('statusText').title = text;
+        noteTimer = setTimeout(() => apply(status), 3000);
+      }
+
+      function apply(s) {
+        if (!s) return;
+        status = s;
+        const signed = !!s.signedIn;
+        const expired = !!s.sessionExpired;
+        const paused = !!(s.settings && s.settings.paused);
+        const startup = !!(s.settings && s.settings.startWithWindows);
+        const code = Number(s.status) || 0;
+        const full = Number(s.settings && s.settings.storageTotal) > 0 &&
+          Number(s.settings && s.settings.storageUsed) >= Number(s.settings.storageTotal);
+
+        let cls = 'ok', glyph = GLYPH.cloud, text = String(s.statusText || 'Idle');
+        if (!signed && expired) {
+          cls = 'error'; glyph = GLYPH.error; text = 'Session expired - sign in again';
+        } else if (!signed) {
+          cls = 'paused'; glyph = GLYPH.cloud; text = 'Sign in to MEGA';
+        } else if (code === 3) {
+          cls = 'error'; glyph = GLYPH.error;
+        } else if (code === 2 || paused) {
+          cls = 'paused'; glyph = GLYPH.pause;
+        } else if (code === 1) {
+          cls = 'sync'; glyph = GLYPH.sync;
+        } else if (full) {
+          cls = 'warn'; glyph = GLYPH.warn; text = 'Storage full';
+        }
+        $('statusGlyph').innerHTML = glyph;
+        $('statusGlyph').style.color = COLOR[cls];
+        $('statusText').textContent = text;
+        $('statusText').title = text;
+
+        $('pause').disabled = !signed || expired;
+        $('pauseLabel').textContent = paused ? 'Resume sync' : 'Pause / Resume sync';
+        $('pauseGlyph').innerHTML = paused ? GLYPH.play : GLYPH.pause;
+        $('startupCheck').classList.toggle('on', startup);
+      }
+
+      const hide = () => {
+        try { window.__TAURI__.window.getCurrentWindow().hide(); } catch { }
+      };
+      const run = (type, payload = {}) => invoke(type, payload)
+        .then(r => { if (r && (r.status || r.settings)) apply(r); })
+        .catch(e => note(e && e.message ? e.message : 'Action failed'));
+
+      if (events.listen) events.listen('status', e => apply(e.payload)).catch(() => { });
+
+      $('open').addEventListener('click', () => { run('app.openMain').finally(hide); });
+      $('pause').addEventListener('click', () => {
+        run(status.settings && status.settings.paused ? 'app.resume' : 'app.pause').finally(hide);
+      });
+      $('startup').addEventListener('click', () => { run('app.toggleStartup').finally(hide); });
+      $('logs').addEventListener('click', async () => {
+        try {
+          const raw = await invoke('app.getLogPath');
+          const path = typeof raw === 'string' ? raw : (raw && raw.path);
+          if (path) await invoke('app.openPath', { path });
+          else note('Log path is not available yet');
+        } catch (e) {
+          note(e && e.message ? e.message : 'Could not open logs');
+        }
+        hide();
+      });
+      $('update').addEventListener('click', async () => {
+        try {
+          const r = await invoke('app.checkUpdate', { force: true });
+          if (r && r.available) {
+            const message = `Version ${r.version} is available (installed: ${r.current}). Install it now?`;
+            if (window.confirm(message)) await invoke('app.applyUpdate');
+          } else if (r && r.error) {
+            note(r.error);
+          } else {
+            note('MegaSyncUnlocked is up to date.');
+            await new Promise(resolve => setTimeout(resolve, 1200));
+          }
+        } catch (e) {
+          note(e && e.message ? e.message : 'Update check failed');
+        }
+        hide();
+      });
+      $('quit').addEventListener('click', () => { run('app.quit').finally(hide); });
+
+      document.addEventListener('keydown', e => { if (e.key === 'Escape') hide(); });
+      invoke('app.getStatus').then(apply).catch(() => { });
+      setInterval(() => invoke('app.getStatus').then(apply).catch(() => { }), 5000);
+    })();
+  </script>
+</body>
+
+</html>

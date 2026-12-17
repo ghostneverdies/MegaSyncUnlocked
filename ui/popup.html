@@ -30,7 +30,8 @@
 
     body {
       margin: 0;
-      background: var(--mid);
+      padding: 6px;
+      background: transparent;
       color: var(--text);
       font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
       overflow: hidden;
@@ -70,6 +71,9 @@
       display: flex;
       flex-direction: column;
       height: 100%;
+      background: var(--mid);
+      border-radius: 10px;
+      overflow: hidden;
     }
 
     .top {
@@ -561,6 +565,7 @@
       <div id="menu" hidden>
         <button id="open">Open app</button>
         <button id="pause">Pause sync</button>
+        <button id="startup">Start with Windows</button>
         <button id="quit" class="danger">Quit</button>
       </div>
 
@@ -739,6 +744,7 @@
 
         $('pause').textContent = c.paused ? 'Resume sync' : 'Pause sync';
         $('pause').hidden = !signed;
+        $('startup').textContent = c.startWithWindows ? 'Start with Windows: On' : 'Start with Windows: Off';
 
         drawStatus(signed, total > 0 && used >= total);
 
@@ -785,6 +791,11 @@
       }
 
       if (events.listen) events.listen('status', e => apply({ data: e.payload })).catch(() => { });
+      // Esc dismisses the popup, like clicking outside it (the host also hides it on focus loss).
+      document.addEventListener('keydown', e => {
+        if (e.key !== 'Escape') return;
+        try { window.__TAURI__.window.getCurrentWindow().hide(); } catch { }
+      });
 
       const tabButtons = [...document.querySelectorAll('nav button')];
       const tabGlider = document.querySelector('.tab-glider');
@@ -824,6 +835,7 @@
         menu.hidden = true;
         send(s.settings && s.settings.paused ? 'app.resume' : 'app.pause');
       });
+      $('startup').addEventListener('click', () => { menu.hidden = true; send('app.toggleStartup'); });
       $('quit').addEventListener('click', () => send('app.quit'));
 
       send('app.getStatus');

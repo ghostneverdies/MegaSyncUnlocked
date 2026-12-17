@@ -70,6 +70,14 @@ fn err(e: anyhow::Error) -> String {
     e.to_string()
 }
 
+/// Account data and sync actions are unavailable until MEGA is signed in.
+async fn require_signin(state: &AppState) -> Result<(), String> {
+    if !state.mega.is_signed_in().await {
+        return Err("Sign in to MEGA first.".into());
+    }
+    Ok(())
+}
+
 fn window(app: &AppHandle, label: &str) -> Result<tauri::WebviewWindow, String> {
     app.get_webview_window(label)
         .ok_or_else(|| format!("Window '{}' is not available", label))
@@ -110,7 +118,8 @@ pub async fn app_get_status(value: Value, state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
-pub async fn app_pick_folder() -> Result<Value, String> {
+pub async fn app_pick_folder(state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     Ok(tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
             .set_title("Select a folder to back up")
@@ -124,6 +133,7 @@ pub async fn app_pick_folder() -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn app_add_folder(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let Some(path) = string_field(&value, "path") else {
         return Ok(state.engine.status(false).await);
     };
@@ -135,30 +145,34 @@ pub async fn app_add_folder(value: Value, state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 pub async fn app_remove_folder(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "id").context("A folder id is required").map_err(err)?;
     state.engine.remove_folder(id).await.map_err(err)
 }
 
 #[tauri::command]
-pub async fn app_pause(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn app_pause(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     state.engine.set_paused(true).await.map_err(err)?;
-    state.engine.status(is_popup(&Value::Null)).await;
-    Ok(state.engine.status(false).await)
+    Ok(state.engine.status(is_popup(&value)).await)
 }
 
 #[tauri::command]
-pub async fn app_resume(state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn app_resume(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     state.engine.set_paused(false).await.map_err(err)?;
-    Ok(state.engine.status(false).await)
+    Ok(state.engine.status(is_popup(&value)).await)
 }
 
 #[tauri::command]
 pub async fn app_scan_now(state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     state.engine.scan_now(None).await.map_err(err)
 }
 
 #[tauri::command]
 pub async fn app_scan_folder(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "folderId")
         .context("A folder id is required")
         .map_err(err)?;
@@ -167,6 +181,7 @@ pub async fn app_scan_folder(value: Value, state: State<'_, AppState>) -> Result
 
 #[tauri::command]
 pub async fn app_list_entries(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "folderId").context("A folder id is required").map_err(err)?;
     let prefix = string_field(&value, "prefix").unwrap_or_default();
     state.db.list_entries(id, &prefix).map_err(err)
@@ -174,6 +189,7 @@ pub async fn app_list_entries(value: Value, state: State<'_, AppState>) -> Resul
 
 #[tauri::command]
 pub async fn app_list_files(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "folderId").context("A folder id is required").map_err(err)?;
     let mut files = state.db.list_folder_files(id).map_err(err)?;
     files.truncate(2000);
@@ -182,6 +198,7 @@ pub async fn app_list_files(value: Value, state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 pub async fn app_folder_details(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "folderId").context("A folder id is required").map_err(err)?;
     let prefix = string_field(&value, "prefix").unwrap_or_default();
     let (folders, files, total_size) = state.db.folder_details(id, &prefix).map_err(err)?;
@@ -190,18 +207,21 @@ pub async fn app_folder_details(value: Value, state: State<'_, AppState>) -> Res
 
 #[tauri::command]
 pub async fn app_search_entries(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let query = string_field(&value, "query").unwrap_or_default();
     state.db.search_entries(&query).map_err(err)
 }
 
 #[tauri::command]
 pub async fn app_list_versions(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "fileId").context("A file id is required").map_err(err)?;
     Ok(json!(state.db.list_versions(id, 500).map_err(err)?))
 }
 
 #[tauri::command]
 pub async fn app_folder_versions(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "folderId").context("A folder id is required").map_err(err)?;
     let prefix = string_field(&value, "prefix").unwrap_or_default();
     Ok(json!(state.db.folder_versions(id, &prefix, 2000).map_err(err)?))
@@ -209,6 +229,7 @@ pub async fn app_folder_versions(value: Value, state: State<'_, AppState>) -> Re
 
 #[tauri::command]
 pub async fn app_export_db(state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let suggested = format!(
         "MegaSyncUnlocked-{}.db",
         chrono::Utc::now().format("%Y%m%d-%H%M")
@@ -249,7 +270,8 @@ pub async fn app_export_db(state: State<'_, AppState>) -> Result<Value, String> 
 }
 
 #[tauri::command]
-pub async fn app_import_db(app: AppHandle) -> Result<Value, String> {
+pub async fn app_import_db(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let source = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
             .set_title("Import backup database")
@@ -285,6 +307,7 @@ pub async fn app_import_db(app: AppHandle) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn app_relocate_folder(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "id").context("A folder id is required").map_err(err)?;
     let picked = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
@@ -315,6 +338,9 @@ pub async fn app_relocate_folder(value: Value, state: State<'_, AppState>) -> Re
 
 #[tauri::command]
 pub async fn app_import_notice(state: State<'_, AppState>) -> Result<Value, String> {
+    if !state.mega.is_signed_in().await {
+        return Ok(Value::Null);
+    }
     let raw = state.db.get_kv("import_notice").map_err(err)?;
     if let Some(raw) = raw {
         state.db.delete_kv("import_notice").map_err(err)?;
@@ -325,6 +351,7 @@ pub async fn app_import_notice(state: State<'_, AppState>) -> Result<Value, Stri
 
 #[tauri::command]
 pub async fn app_restore_version(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "versionId").context("A version id is required").map_err(err)?;
     let version = state.db.get_version(id).map_err(err)?.context("Version not found").map_err(err)?;
     let suggested = version.remote_path.rsplit('/').next().unwrap_or("restored").to_string();
@@ -350,6 +377,7 @@ pub async fn app_restore_version(value: Value, state: State<'_, AppState>) -> Re
 
 #[tauri::command]
 pub async fn app_restore_file_at(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let file_id = i64_field(&value, "fileId").context("A file id is required").map_err(err)?;
     let target = parse_target(string_field(&value, "targetUtc")).map_err(err)?;
     let file = state.db.get_file(file_id).map_err(err)?.context("File not found").map_err(err)?;
@@ -376,6 +404,7 @@ pub async fn app_restore_file_at(value: Value, state: State<'_, AppState>) -> Re
 
 #[tauri::command]
 pub async fn app_rewind_to_date(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let folder_id = i64_field(&value, "folderId").context("A folder id is required").map_err(err)?;
     let target = parse_target(string_field(&value, "targetUtc")).map_err(err)?;
     let prefix = string_field(&value, "prefix").unwrap_or_default();
@@ -404,6 +433,7 @@ pub async fn app_rewind_to_date(value: Value, state: State<'_, AppState>) -> Res
 
 #[tauri::command]
 pub async fn app_snapshot_now(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "fileId").context("A file id is required").map_err(err)?;
     state.engine.snapshot_now(id).await.map_err(err)
 }
@@ -433,6 +463,36 @@ pub async fn app_save_settings(value: Value, state: State<'_, AppState>) -> Resu
     state.settings_dirty.store(false, Ordering::SeqCst);
     state.engine.emit_status().await;
     Ok(state.engine.status(false).await)
+}
+
+/// Shared by the settings UI, the tray menu and the tray popup.
+pub async fn toggle_startup(app: &AppHandle, state: &AppState) -> Result<Value, String> {
+    let (enabled, snapshot, previous) = {
+        let mut guard = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = guard.clone();
+        guard.start_with_windows = !previous.start_with_windows;
+        (guard.start_with_windows, guard.clone(), previous)
+    };
+    if let Err(e) = settings::save_settings(&snapshot).and_then(|_| settings::save_to_db(&state.db, &snapshot)) {
+        let _ = settings::save_settings(&previous);
+        *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+        return Err(format!("Could not update startup setting: {}", e));
+    }
+    let _ = app.emit(
+        "toast",
+        json!({
+            "message": if enabled { "MegaSyncUnlocked will start with Windows." } else { "MegaSyncUnlocked will no longer start with Windows." },
+            "kind": "success"
+        }),
+    );
+    state.engine.emit_status().await;
+    // This command is driven by the tray popup; never hand it the account address.
+    Ok(state.engine.status(true).await)
+}
+
+#[tauri::command]
+pub async fn app_toggle_startup(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    toggle_startup(&app, &state).await
 }
 
 #[tauri::command]
@@ -495,6 +555,11 @@ pub async fn app_login_session(value: Value, state: State<'_, AppState>) -> Resu
 #[tauri::command]
 pub async fn app_logout(state: State<'_, AppState>) -> Result<Value, String> {
     state.mega.logout().await;
+    state
+        .transfers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     state.db.add_activity("info", "Signed out of MEGA", None).map_err(err)?;
     Ok(state.engine.status(false).await)
 }
@@ -513,12 +578,18 @@ pub async fn app_open_path(value: Value) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn app_bin(state: State<'_, AppState>) -> Result<Value, String> {
+    let signed_in = state.mega.is_signed_in().await;
     let days = state
         .settings
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .recycle_days;
-    Ok(json!({"days": days, "files": state.db.bin_list().map_err(err)?}))
+    let files = if signed_in {
+        state.db.bin_list().map_err(err)?
+    } else {
+        Vec::new()
+    };
+    Ok(json!({"days": days, "files": files}))
 }
 
 #[tauri::command]
@@ -536,6 +607,7 @@ pub async fn app_bin_days(value: Value, state: State<'_, AppState>) -> Result<Va
 
 #[tauri::command]
 pub async fn app_bin_restore(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let ids = ids(&value).context("No files selected").map_err(err)?;
     state.engine.bin_restore(&ids).await.map_err(err)?;
     Ok(Value::Null)
@@ -543,6 +615,7 @@ pub async fn app_bin_restore(value: Value, state: State<'_, AppState>) -> Result
 
 #[tauri::command]
 pub async fn app_bin_purge(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let ids = ids(&value).context("No files selected").map_err(err)?;
     state.engine.bin_purge(&ids).await.map_err(err)?;
     Ok(Value::Null)
@@ -595,7 +668,12 @@ pub async fn app_open_transfers(app: AppHandle, state: State<'_, AppState>) -> R
     if let Some(popup) = app.get_webview_window("popup") {
         let _ = popup.hide();
     }
-    show_main(&app, Some("transfers"), None).map_err(err)?;
+    let page = if state.mega.is_signed_in().await {
+        "transfers"
+    } else {
+        "account"
+    };
+    show_main(&app, Some(page), None).map_err(err)?;
     state.engine.emit_status().await;
     Ok(Value::Null)
 }
@@ -604,6 +682,10 @@ pub async fn app_open_transfers(app: AppHandle, state: State<'_, AppState>) -> R
 pub async fn app_add_backup(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     if let Some(popup) = app.get_webview_window("popup") {
         let _ = popup.hide();
+    }
+    if !state.mega.is_signed_in().await {
+        show_main(&app, Some("account"), None).map_err(err)?;
+        return Ok(Value::Null);
     }
     show_main(&app, Some("files"), Some("addFolder")).map_err(err)?;
     state.engine.emit_status().await;

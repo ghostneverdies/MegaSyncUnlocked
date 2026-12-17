@@ -307,6 +307,16 @@ img {
   background: transparent;
 }
 
+.nav-item.locked {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.nav-item.locked:hover {
+  background: transparent;
+  color: var(--muted);
+}
+
 .nav-item:active .glyph {
   transform: scale(0.82);
 }
@@ -1680,6 +1690,12 @@ img {
   gap: 10px;
   margin-top: 10px;
   flex-wrap: wrap;
+}
+
+/* The sign-in card sits in its own wrapper, so it needs the same 16px gap that
+   .account-card has before the Connection panel below it. */
+#accountSignedOut {
+  margin-bottom: 16px;
 }
 
 .signin-panel {

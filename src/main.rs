@@ -9,6 +9,7 @@ mod settings;
 mod state;
 mod sync;
 mod transfer;
+mod tray;
 mod updater;
 mod util;
 mod version;
@@ -20,9 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fs2::FileExt;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, WindowEvent};
+use tauri::Manager;
 
 use state::AppState;
 
@@ -79,18 +78,13 @@ fn main() {
             let state = app.state::<AppState>();
             state.restore_session();
             state.engine.start(app.handle().clone());
-            setup_tray(app.handle())?;
+            tray::setup(app.handle())?;
             if let Some(popup) = app.get_webview_window("popup") {
                 let _ = popup.hide();
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-            }
-        })
+        .on_window_event(|window, event| tray::on_window_event(window, event))
         .invoke_handler(tauri::generate_handler![
             commands::window_minimize,
             commands::window_maximize,
@@ -120,6 +114,7 @@ fn main() {
             commands::app_snapshot_now,
             commands::app_set_settings_dirty,
             commands::app_save_settings,
+            commands::app_toggle_startup,
             commands::app_confirm_close,
             commands::app_open_url,
             commands::app_login,
@@ -139,10 +134,69 @@ fn main() {
             commands::app_add_backup,
             commands::app_quit,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = result {
+        let detail = err.to_string();
+        logger::log("fatal", &format!("Tauri startup failed: {}", detail), None);
+        report_startup_error(&detail);
+        let _ = SINGLE_INSTANCE.swap(false, Ordering::SeqCst);
+        std::process::exit(1);
+    }
 
     let _ = SINGLE_INSTANCE.swap(false, Ordering::SeqCst);
+}
+
+/// Startup failures must be visible even when WebView2 is missing, because in that case Tauri
+/// cannot create any window to show an in-app error. rfd uses the native Win32 dialog APIs and
+/// does not depend on WebView2.
+#[cfg(windows)]
+fn report_startup_error(detail: &str) {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+
+    const WEBVIEW2_URL: &str =
+        "https://developer.microsoft.com/en-us/microsoft-edge/webview2/";
+
+    let lowered = detail.to_ascii_lowercase();
+    let webview2 = lowered.contains("webview") || lowered.contains("edge webview");
+
+    let (title, body, buttons) = if webview2 {
+        (
+            "WebView2 Runtime Missing",
+            format!(
+                "This application requires the Microsoft Edge WebView2 Runtime to run.\n\n\
+                 Click OK to open the official Microsoft download page, or Cancel to exit.\n\n\
+                 Technical details: {}",
+                detail
+            ),
+            MessageButtons::OkCancel,
+        )
+    } else {
+        (
+            "MegaSyncUnlocked failed to start",
+            format!(
+                "MegaSyncUnlocked could not start.\n\nTechnical details: {}",
+                detail
+            ),
+            MessageButtons::Ok,
+        )
+    };
+
+    let choice = MessageDialog::new()
+        .set_level(MessageLevel::Error)
+        .set_title(title)
+        .set_description(&body)
+        .set_buttons(buttons)
+        .show();
+
+    if webview2 && choice == MessageDialogResult::Ok {
+        let _ = open::that(WEBVIEW2_URL);
+    }
+}
+
+#[cfg(not(windows))]
+fn report_startup_error(detail: &str) {
+    eprintln!("MegaSyncUnlocked failed to start: {}", detail);
 }
 
 fn wait_for_previous_instance() {
@@ -198,104 +252,4 @@ fn acquire_single_instance() -> bool {
     }
     std::mem::forget(file);
     true
-}
-
-fn setup_tray(app: &AppHandle) -> anyhow::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open MegaSyncUnlocked", true, None::<&str>)?;
-    let pause = MenuItem::with_id(app, "pause", "Pause sync", true, None::<&str>)?;
-    let logs = MenuItem::with_id(app, "logs", "Open logs", true, None::<&str>)?;
-    let update = MenuItem::with_id(app, "update", "Check for updates", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &pause, &logs, &update, &separator, &quit])?;
-
-    let icon = app
-        .default_window_icon()
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("Missing app icon"))?;
-    let tray = TrayIconBuilder::new()
-        .icon(icon)
-        .menu(&menu)
-        .tooltip(settings::APP_NAME)
-        .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                toggle_popup(tray.app_handle());
-            }
-        })
-        .on_menu_event(move |app, event| match event.id().as_ref() {
-            "open" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
-            "pause" => {
-                let engine = app.state::<AppState>().engine.clone();
-                let paused = engine.is_paused();
-                tauri::async_runtime::spawn(async move {
-                    let _ = engine.set_paused(!paused).await;
-                });
-            }
-            "logs" => {
-                let path = logger::log_path();
-                let parent = path.parent().unwrap_or(&path);
-                let _ = open::that(parent);
-            }
-            "update" => {
-                let (db, settings) = {
-                    let state = app.state::<AppState>();
-                    (state.db.clone(), state.settings.clone())
-                };
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let result = updater::check(&db, &settings, true).await;
-                    if result.available {
-                        if let Some(url) = result.release_url.as_deref() {
-                            let _ = open::that(url);
-                        }
-                    } else {
-                        let _ = app_handle.emit(
-                            "toast",
-                            serde_json::json!({"message": "MegaSyncUnlocked is up to date", "kind": "info"}),
-                        );
-                    }
-                });
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .build(app)?;
-    app.manage(tray);
-    Ok(())
-}
-
-fn toggle_popup(app: &AppHandle) {
-    let Some(popup) = app.get_webview_window("popup") else {
-        return;
-    };
-    if popup.is_visible().unwrap_or(false) {
-        let _ = popup.hide();
-        return;
-    }
-    if let Some(monitor) = app.primary_monitor().ok().flatten() {
-        let area = monitor.work_area();
-        let size = popup.outer_size().unwrap_or_default();
-        let x = area.position.x + area.size.width as i32 - size.width as i32 - 10;
-        let y = area.position.y + area.size.height as i32 - size.height as i32 - 10;
-        let _ = popup.set_position(Position::Physical(PhysicalPosition { x, y }));
-    }
-    let _ = popup.show();
-    let _ = popup.set_focus();
-    let engine = app.state::<AppState>().engine.clone();
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let status = engine.status(true).await;
-        let _ = handle.emit("status", status);
-    });
 }

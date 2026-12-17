@@ -1046,15 +1046,34 @@ impl SyncEngine {
         let settings = self.settings_snapshot();
         let mega = self.mega.status().await;
         let runtime = self.runtime.lock().await.clone();
-        let pending = self.db.count_pending().unwrap_or(0);
-        let folders = self.db.list_folders().unwrap_or_default();
-        let recent = self.db.recent_activity(60).unwrap_or_default();
-        let transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
-        let active = self.transfers.lock().unwrap_or_else(|e| e.into_inner()).active_count();
+        let signed_in = mega.signed_in;
+        let pending = if signed_in { self.db.count_pending().unwrap_or(0) } else { 0 };
+        let folders = if signed_in {
+            self.db.list_folders().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let recent = if signed_in {
+            self.db.recent_activity(60).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let transfers = if signed_in {
+            self.transfers.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+        } else {
+            Vec::new()
+        };
+        let active = if signed_in {
+            self.transfers.lock().unwrap_or_else(|e| e.into_inner()).active_count()
+        } else {
+            0
+        };
 
-        let storage_full = mega.storage_total > 0 && mega.storage_used >= mega.storage_total;
-        let (status, status_text) = if runtime.session_expired && !mega.signed_in {
+        let storage_full = signed_in && mega.storage_total > 0 && mega.storage_used >= mega.storage_total;
+        let (status, status_text) = if !signed_in && (runtime.session_expired || mega.session_expired) {
             (3, "Session expired - sign in again".to_string())
+        } else if !signed_in {
+            (0, "Sign in to MEGA".to_string())
         } else if settings.paused {
             (2, "Paused".to_string())
         } else if let Some(error) = runtime.last_error.as_deref() {
@@ -1066,9 +1085,9 @@ impl SyncEngine {
         };
 
         let mut settings_json = serde_json::to_value(&settings).unwrap_or_else(|_| json!({}));
-        settings_json["storageUsed"] = json!(mega.storage_used);
-        settings_json["storageTotal"] = json!(mega.storage_total);
-        settings_json["transferred"] = json!(mega.storage_sent);
+        settings_json["storageUsed"] = json!(if signed_in { mega.storage_used } else { 0 });
+        settings_json["storageTotal"] = json!(if signed_in { mega.storage_total } else { 0 });
+        settings_json["transferred"] = json!(if signed_in { mega.storage_sent } else { 0 });
         settings_json["allTransfers"] = json!(active);
 
         json!({
@@ -1079,8 +1098,12 @@ impl SyncEngine {
             "signedIn": mega.signed_in,
             "sessionExpired": mega.session_expired || runtime.session_expired,
             "pendingCount": pending,
-            "lastSyncUtc": runtime.last_sync.or_else(|| self.db.last_snapshot_overall().ok().flatten().map(|v| v.to_rfc3339())),
-            "lastError": runtime.last_error.clone().map(Value::String).unwrap_or(Value::Null),
+            "lastSyncUtc": if signed_in {
+                runtime.last_sync.or_else(|| self.db.last_snapshot_overall().ok().flatten().map(|v| v.to_rfc3339()))
+            } else {
+                None
+            },
+            "lastError": if signed_in { runtime.last_error.clone().map(Value::String).unwrap_or(Value::Null) } else { Value::Null },
             "folders": folders,
             "settings": settings_json,
             "recent": recent,
@@ -1091,9 +1114,16 @@ impl SyncEngine {
     }
 
     pub async fn emit_status(&self) {
-        let status = self.status(false).await;
+        let full = self.status(false).await;
         if let Some(app) = self.app.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = app.emit("status", status);
+            // The global event is deliberately sanitized: the tray popup listens to it too, so it
+            // must never carry the signed-in account address. Main gets the full payload by target.
+            let mut public = full.clone();
+            public["accountEmail"] = Value::Null;
+            let _ = app.emit("status", public);
+            let mut main = full;
+            main["hostTarget"] = json!("main");
+            let _ = app.emit_to("main", "status", main);
         }
     }
 }

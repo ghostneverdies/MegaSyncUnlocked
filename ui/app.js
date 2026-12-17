@@ -20,6 +20,17 @@
   const on = (s, ev, fn) => { const el = $(s); if (el) el.addEventListener(ev, fn); };
 
   const PAGES = ['dashboard', 'transfers', 'files', 'bin', 'settings', 'account'];
+  const ACCOUNT_DATA_PAGES = ['dashboard', 'transfers', 'files', 'bin'];
+  // Everything in this set touches the signed-in account. The Rust host enforces the same rule;
+  // keeping it here too means the UI never even asks while signed out.
+  const AUTH_COMMANDS = new Set([
+    'app_pick_folder', 'app_add_folder', 'app_remove_folder', 'app_pause', 'app_resume',
+    'app_scan_now', 'app_scan_folder', 'app_list_entries', 'app_list_files',
+    'app_folder_details', 'app_search_entries', 'app_export_db', 'app_import_db',
+    'app_import_notice', 'app_relocate_folder', 'app_list_versions', 'app_folder_versions',
+    'app_restore_version', 'app_restore_file_at', 'app_rewind_to_date', 'app_snapshot_now',
+    'app_bin', 'app_bin_restore', 'app_bin_purge'
+  ]);
 
   const state = {
     status: null,
@@ -52,6 +63,21 @@
     binTimer: 0
   };
 
+  function resetFilesState() {
+    state.files = {
+      folderId: null, folder: null, prefix: '', crumbs: [], token: 0, sig: '',
+      back: [], fwd: [], sort: { key: 'name', dir: 1 }, xitems: []
+    };
+    state.verFolder = null;
+    state.verFileId = null;
+    state.verPrefix = '';
+    state.verPath = null;
+    state.verPick = null;
+    state.verPicker = null;
+    closeFolderMenu();
+    clearSearch({ rerender: false });
+  }
+
 
   function diag(message) {
     try { invoke('app.log', { message: String(message).slice(0, 600) }, 0).catch(() => { }); } catch { }
@@ -60,7 +86,14 @@
   window.addEventListener('unhandledrejection', (e) => diag(`UI unhandled: ${(e.reason && e.reason.message) || e.reason}`));
 
 
-  const post = (type, payload = {}, timeoutMs = 30000) => invoke(type, payload, timeoutMs);
+  const post = (type, payload = {}, timeoutMs = 30000) => {
+    const cmd = command(type);
+    if (AUTH_COMMANDS.has(cmd) && !(state.status && state.status.signedIn)) {
+      requestPage('account');
+      return Promise.reject(new Error('Sign in to MEGA first.'));
+    }
+    return invoke(cmd, payload, timeoutMs);
+  };
 
   function onEvent(type, fn) {
     if (!events.listen) return;
@@ -230,7 +263,12 @@
   }
 
   async function requestPage(name) {
-    if (!PAGES.includes(name) || state.page === name) return;
+    if (!PAGES.includes(name)) return;
+    if (ACCOUNT_DATA_PAGES.includes(name) && !(state.status && state.status.signedIn)) {
+      toast('Sign in to MEGA first.', 'error');
+      name = 'account';
+    }
+    if (state.page === name) return;
     if (state.page === 'settings' && state.dirty) {
       const choice = await askUnsaved('Leave settings?', 'You have settings changes that are not saved yet.');
       if (choice === 'cancel') return;
@@ -300,9 +338,23 @@
     }
     if (!expired) state.sessionNoticed = false;
 
-    renderBackupFolders(s.folders || []);
-    renderActivity(s.recent || []);
-    renderTransfers(s);
+    // Account data must never be visible while signed out, even if the UI was already open.
+    const visible = signed && !expired;
+    renderBackupFolders(visible ? (s.folders || []) : []);
+    renderActivity(visible ? (s.recent || []) : []);
+    renderTransfers(visible ? s : { transfers: [], activeTransfers: 0, settings: c });
+    if (!visible) {
+      state.bin.files = [];
+      resetFilesState();
+      renderBin();
+      if (ACCOUNT_DATA_PAGES.includes(state.page)) setPage('account');
+    }
+    $$('.nav-item').forEach((b) => {
+      const locked = !visible && ACCOUNT_DATA_PAGES.includes(b.dataset.page);
+      b.classList.toggle('locked', locked);
+      if (locked) b.setAttribute('aria-disabled', 'true');
+      else b.removeAttribute('aria-disabled');
+    });
     if (!state.settingsLoaded) fillSettings(c);
   }
 
@@ -869,6 +921,11 @@
   }
 
   async function addFolderFlow() {
+    if (!(state.status && state.status.signedIn)) {
+      toast('Sign in to MEGA first.', 'error');
+      await requestPage('account');
+      return;
+    }
     try {
       const picked = await post('app.pickFolder');
       if (!picked) return;
@@ -984,6 +1041,11 @@
   }
 
   async function openVersions(target, mode) {
+    if (!(state.status && state.status.signedIn)) {
+      toast('Sign in to MEGA first.', 'error');
+      await requestPage('account');
+      return;
+    }
     const folder = target.folder;
     state.verFolder = folder;
     state.verFileId = target.fileId || null;
@@ -1532,7 +1594,10 @@
 
   async function logout() {
     try {
+      state.bin.files = [];
+      resetFilesState();
       applyStatus(await post('app.logout'));
+      setPage('account');
       toast('Signed out');
     } catch (e) {
       toast(e.message, 'error');
@@ -1552,6 +1617,11 @@
 
 
   async function loadBin() {
+    if (!(state.status && state.status.signedIn)) {
+      state.bin.files = [];
+      renderBin();
+      return;
+    }
     try {
       const r = await post('app.bin');
       state.bin = { days: r.days ?? 7, files: r.files || [], sort: state.bin.sort };
@@ -2037,7 +2107,9 @@
       if ($('#winMaxGlyph')) $('#winMaxGlyph').textContent = state.maximized ? '\uE923' : '\uE922';
       if ($('#winMax')) $('#winMax').title = state.maximized ? 'Restore' : 'Maximize';
     });
-    onEvent('status', applyStatus);
+    // Global status events are sanitized for the tray popup; only the host-targeted event has the
+    // full account payload needed by the main window.
+    onEvent('status', (s) => { if (s && s.hostTarget === 'main') applyStatus(s); });
     onEvent('navigate', async (d) => {
       if (!d) return;
       if (d.action === 'sessionExpired') { state.sessionNoticed = true; showSessionExpired(state.status); return; }
