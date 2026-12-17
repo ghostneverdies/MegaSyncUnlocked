@@ -28,7 +28,26 @@ use state::AppState;
 
 static SINGLE_INSTANCE: AtomicBool = AtomicBool::new(false);
 
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic".into());
+        logger::log("fatal", &format!("panic at {}: {}", location, payload), None);
+        default(info);
+    }));
+}
+
 fn main() {
+    install_panic_hook();
     wait_for_previous_instance();
     if !acquire_single_instance() {
         #[cfg(windows)]

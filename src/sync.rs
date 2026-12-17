@@ -112,7 +112,9 @@ impl SyncEngine {
             *guard = Some(app);
         }
         let engine = self.clone();
-        tokio::spawn(async move { engine.loop_task().await });
+        // `start` is called from Tauri's setup hook, where no Tokio runtime is entered, so
+        // `tokio::spawn` would panic here. Use Tauri's runtime (which is Tokio underneath).
+        tauri::async_runtime::spawn(async move { engine.loop_task().await });
     }
 
     pub fn settings_snapshot(&self) -> AppSettings {

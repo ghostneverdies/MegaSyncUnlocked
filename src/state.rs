@@ -62,7 +62,8 @@ impl AppState {
         let mega = self.mega.clone();
         let engine = self.engine.clone();
         let db = self.db.clone();
-        tokio::spawn(async move {
+        // Called from Tauri's setup hook, which has no Tokio runtime on the calling thread.
+        tauri::async_runtime::spawn(async move {
             match mega.restore().await {
                 Ok(()) => {
                     if mega.is_signed_in().await {
