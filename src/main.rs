@@ -14,6 +14,7 @@ mod util;
 mod version;
 
 use std::fs::OpenOptions;
+#[cfg(not(windows))]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

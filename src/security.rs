@@ -21,7 +21,8 @@ fn from_blob(blob: &windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB) 
 
 #[cfg(windows)]
 fn protect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::LocalFree;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
     };
@@ -32,7 +33,7 @@ fn protect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         let mut output = CRYPT_INTEGER_BLOB::default();
         CryptProtectData(
             &input,
-            std::ptr::null(),
+            PCWSTR::null(),
             Some(&entropy),
             None,
             None,
@@ -42,7 +43,7 @@ fn protect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("DPAPI protect failed: {}", e))?;
         let bytes = from_blob(&output);
         if !output.pbData.is_null() {
-            let _ = LocalFree(output.pbData as isize);
+            let _ = LocalFree(HLOCAL(output.pbData.cast()));
         }
         Ok(bytes)
     }
@@ -50,7 +51,7 @@ fn protect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(windows)]
 fn unprotect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Foundation::LocalFree;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
     };
@@ -71,7 +72,7 @@ fn unprotect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("DPAPI unprotect failed: {}", e))?;
         let bytes = from_blob(&output);
         if !output.pbData.is_null() {
-            let _ = LocalFree(output.pbData as isize);
+            let _ = LocalFree(HLOCAL(output.pbData.cast()));
         }
         Ok(bytes)
     }
