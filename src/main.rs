@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fs2::FileExt;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, WindowEvent};
 
@@ -127,7 +127,8 @@ fn main() {
 
 fn wait_for_previous_instance() {
     for arg in std::env::args() {
-        let Some(value) = arg.to_lowercase().strip_prefix("--wait-pid=") else {
+        let lowered = arg.to_lowercase();
+        let Some(value) = lowered.strip_prefix("--wait-pid=") else {
             continue;
         };
         let Ok(pid) = value.parse::<u32>() else {
@@ -180,18 +181,13 @@ fn acquire_single_instance() -> bool {
 }
 
 fn setup_tray(app: &AppHandle) -> anyhow::Result<()> {
-    let open = MenuItem::new(app, "Open MegaSyncUnlocked", true, None)?;
-    let pause = MenuItem::new(app, "Pause sync", true, None)?;
-    let logs = MenuItem::new(app, "Open logs", true, None)?;
-    let update = MenuItem::new(app, "Check for updates", true, None)?;
-    let quit = MenuItem::new(app, "Quit", true, None)?;
-    let menu = Menu::new(app)?
-        .item(&open)
-        .item(&pause)
-        .item(&logs)
-        .item(&update)
-        .separator()
-        .item(&quit);
+    let open = MenuItem::with_id(app, "open", "Open MegaSyncUnlocked", true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", "Pause sync", true, None::<&str>)?;
+    let logs = MenuItem::with_id(app, "logs", "Open logs", true, None::<&str>)?;
+    let update = MenuItem::with_id(app, "update", "Check for updates", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&open, &pause, &logs, &update, &separator, &quit])?;
 
     let icon = app
         .default_window_icon()
@@ -220,10 +216,10 @@ fn setup_tray(app: &AppHandle) -> anyhow::Result<()> {
                 }
             }
             "pause" => {
-                let state = app.state::<AppState>();
-                let paused = state.engine.is_paused();
+                let engine = app.state::<AppState>().engine.clone();
+                let paused = engine.is_paused();
                 tauri::async_runtime::spawn(async move {
-                    let _ = state.engine.set_paused(!paused).await;
+                    let _ = engine.set_paused(!paused).await;
                 });
             }
             "logs" => {
@@ -232,10 +228,13 @@ fn setup_tray(app: &AppHandle) -> anyhow::Result<()> {
                 let _ = open::that(parent);
             }
             "update" => {
-                let state = app.state::<AppState>();
+                let (db, settings) = {
+                    let state = app.state::<AppState>();
+                    (state.db.clone(), state.settings.clone())
+                };
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let result = updater::check(&state.db, &state.settings, true).await;
+                    let result = updater::check(&db, &settings, true).await;
                     if result.available {
                         if let Some(url) = result.release_url.as_deref() {
                             let _ = open::that(url);
@@ -273,10 +272,10 @@ fn toggle_popup(app: &AppHandle) {
     }
     let _ = popup.show();
     let _ = popup.set_focus();
-    let state = app.state::<AppState>();
+    let engine = app.state::<AppState>().engine.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let status = state.engine.status(true).await;
+        let status = engine.status(true).await;
         let _ = handle.emit("status", status);
     });
 }

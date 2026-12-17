@@ -141,3 +141,30 @@ fn iso_now() -> String {
         .unwrap_or_else(|| chrono::DateTime::from_timestamp(0, 0).unwrap())
         .to_rfc3339()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_accumulates_and_completes_at_double_size() {
+        let mut t = TransferTracker::new();
+        let id = t.begin("dir/a.txt", 100);
+        assert!(t.add_bytes(id, 10)); // first update always raises
+        assert!(!t.add_bytes(id, 10)); // throttled within 700 ms
+        assert_eq!(t.snapshot()[0].done, 20);
+        t.complete(id);
+        let item = &t.snapshot()[0];
+        assert_eq!((item.state, item.done), ("done", 200));
+        assert_eq!(t.active_count(), 0);
+    }
+
+    #[test]
+    fn bytes_after_finish_are_ignored() {
+        let mut t = TransferTracker::new();
+        let id = t.begin("a", 5);
+        t.fail(id, "boom");
+        assert!(!t.add_bytes(id, 3));
+        assert_eq!(t.snapshot()[0].done, 0);
+    }
+}

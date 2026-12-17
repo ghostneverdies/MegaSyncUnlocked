@@ -150,7 +150,7 @@ pub async fn restore_deleted(db: &Db, mega: &MegaClient, file_id: i64) -> anyhow
     updated.deleted_local_utc = None;
     updated.updated_utc = Some(now_iso());
     db.upsert_file(&updated)?;
-    db.add_activity("info", "Deleted file restored", Some(&file.rel_path))?;
+    db.add_activity("info", "Deleted file restored", Some(&updated.rel_path))?;
     Ok(())
 }
 
@@ -264,7 +264,7 @@ pub async fn prune(db: &Db, mega: &MegaClient, file: &FileRow, settings: &AppSet
     keep.insert(versions[0].id);
     let mut per_day: std::collections::HashSet<String> = std::collections::HashSet::new();
     for version in &versions {
-        let day = version.created_utc.chars().take(10).unwrap_or("").to_string();
+        let day: String = version.created_utc.chars().take(10).collect();
         if version.is_daily_checkpoint && day >= cutoff_date && per_day.insert(day) {
             keep.insert(version.id);
         }

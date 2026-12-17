@@ -351,12 +351,12 @@ impl SyncEngine {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let after = std::fs::metadata(&local)?;
         if before.len() != after.len() || before.modified()? != after.modified()? {
-            let engine = self.clone();
-            let rel = rel.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let _ = engine.process_file(folder_id, &rel, reason, forced).await;
-            });
+            // Still being written: re-queue through the debounce map instead of recursing,
+            // so the periodic debounce pass picks it up once it has settled.
+            self.debounce
+                .lock()
+                .await
+                .insert((folder_id, rel.clone()), Instant::now() + Duration::from_secs(2));
             return Ok(());
         }
 
@@ -454,10 +454,29 @@ impl SyncEngine {
         let _permit = self
             .sem
             .clone()
-            .acquire_many(permits as u32)
+            .acquire_many_owned(permits as u32)
             .await
             .context("Upload semaphore closed")?;
         let tx = self.transfers.lock().unwrap_or_else(|e| e.into_inner()).begin(&file.rel_path, file.size as u64);
+
+        // Feed live byte counts into the transfer tracker. Uploads hold every permit, so only one
+        // file is in flight and a single hook is enough. The UI scales progress against size * 2
+        // (the C# SDK read each file twice), so a single pass counts double to reach 100%.
+        let progress: Arc<dyn Fn(u64) + Send + Sync> = {
+            let transfers = self.transfers.clone();
+            let engine = self.clone();
+            Arc::new(move |delta: u64| {
+                let raise = transfers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .add_bytes(tx, delta.saturating_mul(2));
+                if raise {
+                    let engine = engine.clone();
+                    tokio::spawn(async move { engine.emit_status().await });
+                }
+            })
+        };
+        self.mega.set_progress_callback(Some(progress)).await;
 
         let result = if !self.mega.is_signed_in().await {
             if !self.mega.reauthenticate().await.unwrap_or(false) {
@@ -469,6 +488,8 @@ impl SyncEngine {
         } else {
             self.do_snapshot_inner(&folder, &file, &local, reason, known_hash).await
         };
+
+        self.mega.set_progress_callback(None).await;
 
         match result {
             Ok(()) => {
@@ -878,14 +899,14 @@ impl SyncEngine {
                 let _ = engine.initial_scan(&folder).await;
             });
         }
-        self.status(false).await
+        Ok(self.status(false).await)
     }
 
     pub async fn remove_folder(&self, id: i64) -> anyhow::Result<Value> {
         self.watchers.lock().await.remove(&id);
         self.db.remove_folder(id)?;
         self.db.add_activity("info", "Backup folder removed", None)?;
-        self.status(false).await
+        Ok(self.status(false).await)
     }
 
     pub async fn scan_now(&self, folder_id: Option<i64>) -> anyhow::Result<Value> {
@@ -911,7 +932,7 @@ impl SyncEngine {
         self.runtime.lock().await.scanning = false;
         self.db.add_activity("info", "Scan completed", None)?;
         self.emit_status().await;
-        self.status(false).await
+        Ok(self.status(false).await)
     }
 
     pub async fn relocate_folder(&self, id: i64, new_path: &str, download_first: bool) -> anyhow::Result<Value> {
@@ -947,7 +968,7 @@ impl SyncEngine {
                 let _ = engine.initial_scan(&folder).await;
             });
         }
-        self.status(false).await
+        Ok(self.status(false).await)
     }
 
     pub async fn restore_version(&self, version_id: i64, destination: &Path) -> anyhow::Result<Value> {
@@ -1016,7 +1037,7 @@ impl SyncEngine {
         let local = crate::util::safe_join(Path::new(&folder.local_path), &file.rel_path)
             .context("Invalid file path")?;
         self.do_snapshot(folder, file, local, SnapshotReason::Manual, None).await?;
-        self.status(false).await
+        Ok(self.status(false).await)
     }
 
     pub async fn status(&self, popup: bool) -> Value {

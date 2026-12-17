@@ -411,9 +411,10 @@ impl Db {
         let mut stmt = c.prepare(
             "SELECT id FROM files WHERE folder_id=?1 AND state='DeletedLocal' AND deleted_local_utc<?2",
         )?;
-        stmt.query_map(params![folder_id, cutoff], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let rows = stmt
+            .query_map(params![folder_id, cutoff], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn list_folder_files(&self, folder_id: i64) -> anyhow::Result<Vec<FileRow>> {
@@ -468,6 +469,7 @@ impl Db {
              WHERE folder_id=?1 AND state NOT IN ('Ignored','DeletedLocal') AND lower(rel_path) LIKE ?2",
             params![folder_id, pattern, now_iso()],
         )
+        .map(|n| n as i64)
         .map_err(Into::into)
     }
 
@@ -535,9 +537,10 @@ impl Db {
             "SELECT {} FROM versions WHERE file_id=?1 ORDER BY created_utc DESC, id DESC LIMIT ?2",
             Self::VERSION_COLUMNS
         ))?;
-        stmt.query_map(params![file_id, limit as i64], Self::version_from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let rows = stmt
+            .query_map(params![file_id, limit as i64], Self::version_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn all_versions(&self, file_id: i64) -> anyhow::Result<Vec<VersionRow>> {
@@ -1047,7 +1050,7 @@ pub fn apply_pending_import() -> anyhow::Result<bool> {
     for path in with_sidecars(&live) {
         let _ = std::fs::remove_file(path);
     }
-    let mut imported = Db::open(&pending)?;
+    let imported = Db::open(&pending)?;
     imported.post_import_cleanup()?;
     imported.set_startup_in_settings(crate::settings::is_startup_registered())?;
     let (folders, files, versions) = imported.summary()?;
@@ -1084,7 +1087,7 @@ pub fn apply_pending_import() -> anyhow::Result<bool> {
         &format!("Database imported ({} files, {} versions). Sign in to MEGA to continue.", files, versions),
         None,
     )?;
-    if let Ok(mut entries) = std::fs::read_dir(backup_dir()) {
+    if let Ok(entries) = std::fs::read_dir(backup_dir()) {
         let mut backups: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
         backups.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
         while backups.len() > 5 {

@@ -240,15 +240,16 @@ impl MegaClient {
         *self.expired.lock().await = false;
     }
 
+    /// Installs (or clears) a per-upload progress hook. It is called with the number of bytes
+    /// read since the previous call, not a running total.
     pub async fn set_progress_callback(&self, callback: Option<Arc<dyn Fn(u64) + Send + Sync>>) {
         *self.progress.lock().await = callback;
     }
 
     fn normalize_path(path: &str) -> String {
-        let parts: Vec<&str> = path
-            .trim()
+        let unified = path.trim().replace('\\', "/");
+        let parts: Vec<&str> = unified
             .trim_matches('/')
-            .replace('\\', "/")
             .split('/')
             .filter(|p| !p.is_empty())
             .collect();
@@ -347,15 +348,17 @@ impl MegaClient {
         let sent = self.sent.clone();
         let reader = ProgressReader {
             inner: file.compat(),
-            on_progress: move |bytes| {
-                let mut total = sent.lock().unwrap();
-                *total += bytes;
-                let total = *total;
+            on_progress: Box::new(move |delta| {
+                let total = {
+                    let mut total = sent.lock().unwrap();
+                    *total += delta;
+                    *total
+                };
+                let _ = total;
                 if let Some(callback) = &progress {
-                    callback(total);
+                    callback(delta);
                 }
-            },
-            last: 0,
+            }),
         };
         client
             .upload_node(parent, name, size, reader, LastModified::Set(modified))
@@ -520,8 +523,8 @@ impl MegaClient {
 
 struct ProgressReader<R> {
     inner: R,
+    /// Called with the number of bytes read by each successful poll (a delta, not a running total).
     on_progress: Box<dyn Fn(u64) + Send + Sync>,
-    last: u64,
 }
 
 impl<R: futures::io::AsyncRead + Unpin> futures::io::AsyncRead for ProgressReader<R> {
@@ -534,11 +537,43 @@ impl<R: futures::io::AsyncRead + Unpin> futures::io::AsyncRead for ProgressReade
         let pinned = std::pin::Pin::new(&mut this.inner);
         match pinned.poll_read(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => {
-                this.last += n as u64;
-                (this.on_progress)(this.last);
+                if n > 0 {
+                    (this.on_progress)(n as u64);
+                }
                 std::task::Poll::Ready(Ok(n))
             }
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::io::AsyncReadExt;
+
+    #[test]
+    fn normalize_path_handles_separators() {
+        assert_eq!(MegaClient::normalize_path(" \\a\\b/ "), "/a/b");
+        assert_eq!(MegaClient::normalize_path("//"), "/");
+    }
+
+    #[test]
+    fn progress_reader_reports_deltas() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let seen = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(AtomicU64::new(0));
+        let (s, c) = (seen.clone(), calls.clone());
+        let mut reader = ProgressReader {
+            inner: futures::io::Cursor::new(vec![7u8; 10_000]),
+            on_progress: Box::new(move |d| {
+                s.fetch_add(d, Ordering::SeqCst);
+                c.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+        let mut out = Vec::new();
+        futures::executor::block_on(reader.read_to_end(&mut out)).unwrap();
+        assert_eq!(out.len(), 10_000);
+        assert_eq!(seen.load(Ordering::SeqCst), 10_000); // sum of deltas == file size
     }
 }

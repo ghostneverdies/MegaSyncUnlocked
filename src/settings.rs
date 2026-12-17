@@ -143,6 +143,7 @@ pub fn save_settings(s: &AppSettings) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn apply_start_with_windows(enabled: bool) -> anyhow::Result<()> {
