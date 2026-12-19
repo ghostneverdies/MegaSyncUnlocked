@@ -31,7 +31,7 @@
 
     body {
       margin: 0;
-      padding: 6px;
+      padding: 4px;
       background: transparent;
       color: var(--menu-fg);
       font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -48,9 +48,8 @@
 
     .menu {
       height: 100%;
-      padding: 4px;
+      padding: 3px;
       background: var(--menu-bg);
-      border: 1px solid var(--menu-border);
       border-radius: 8px;
       animation: pop .14s cubic-bezier(.2, .8, .2, 1);
     }
@@ -66,7 +65,7 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      padding: 8px 10px;
+      padding: 6px 8px;
     }
 
     .appmark {
@@ -94,7 +93,7 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      margin-top: 3px;
+      margin-top: 2px;
       color: var(--menu-muted);
       font-size: 12px;
     }
@@ -106,7 +105,7 @@
     }
 
     .status-text {
-      max-width: 220px;
+      max-width: 170px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -114,18 +113,18 @@
 
     .sep {
       height: 1px;
-      margin: 4px 6px;
+      margin: 3px 6px;
       background: var(--sep);
     }
 
     button.item {
       width: 100%;
-      min-height: 38px;
+      min-height: 30px;
       display: grid;
       grid-template-columns: 24px 1fr auto;
       align-items: center;
       column-gap: 6px;
-      padding: 10px 8px;
+      padding: 5px 8px;
       border: 0;
       border-radius: 6px;
       background: transparent;
@@ -230,7 +229,7 @@
     </button>
   </div>
 
-  <script src="lockdown.js"></script>
+  <script>document.addEventListener('contextmenu', (e) => e.preventDefault());</script>
   <script>
     (() => {
       const tauri = window.__TAURI__ || {};
@@ -241,7 +240,7 @@
         .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
         .toLowerCase();
       const invoke = (type, payload = {}) => core.invoke
-        ? core.invoke(command(type), { payload: { ...payload, popup: true } })
+        ? core.invoke(command(type), { value: { payload: { ...payload, popup: true } } })
         : Promise.reject(new Error('Tauri host not available'));
 
       const $ = id => document.getElementById(id);
@@ -316,7 +315,7 @@
       };
       const run = (type, payload = {}) => invoke(type, payload)
         .then(r => { if (r && (r.status || r.settings)) apply(r); })
-        .catch(e => note(e && e.message ? e.message : 'Action failed'));
+        .catch(e => note((typeof e === 'string' && e) ? e : e && e.message ? e.message : 'Action failed'));
 
       if (events.listen) events.listen('status', e => apply(e.payload)).catch(() => { });
 
@@ -332,7 +331,7 @@
           if (path) await invoke('app.openPath', { path });
           else note('Log path is not available yet');
         } catch (e) {
-          note(e && e.message ? e.message : 'Could not open logs');
+          note((typeof e === 'string' && e) ? e : e && e.message ? e.message : 'Could not open logs');
         }
         hide();
       });
@@ -340,8 +339,10 @@
         try {
           const r = await invoke('app.checkUpdate', { force: true });
           if (r && r.available) {
-            const message = `Version ${r.version} is available (installed: ${r.current}). Install it now?`;
-            if (window.confirm(message)) await invoke('app.applyUpdate');
+            // Installing is confirmed in the main window (its Update button), not with a browser popup.
+            note(`Version ${r.version} is available`);
+            await new Promise(resolve => setTimeout(resolve, 900));
+            await invoke('app.openMain');
           } else if (r && r.error) {
             note(r.error);
           } else {
@@ -349,7 +350,7 @@
             await new Promise(resolve => setTimeout(resolve, 1200));
           }
         } catch (e) {
-          note(e && e.message ? e.message : 'Update check failed');
+          note((typeof e === 'string' && e) ? e : e && e.message ? e.message : 'Update check failed');
         }
         hide();
       });

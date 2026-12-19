@@ -632,10 +632,13 @@ fn ids(value: &Value) -> Option<Vec<i64>> {
 }
 
 #[tauri::command]
-pub async fn app_check_update(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+pub async fn app_check_update(app: AppHandle, value: Value, state: State<'_, AppState>) -> Result<Value, String> {
     let force = bool_field(&value, "force");
     let result = updater::check(&state.db, &state.settings, force).await;
-    Ok(serde_json::to_value(result).unwrap_or(Value::Null))
+    let json = serde_json::to_value(result).unwrap_or(Value::Null);
+    // Let every window (notably the main window's Update button) see the latest result.
+    let _ = app.emit("update.state", json.clone());
+    Ok(json)
 }
 
 #[tauri::command]

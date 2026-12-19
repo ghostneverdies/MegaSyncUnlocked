@@ -2868,3 +2868,112 @@ img {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+
+/* Password field: hide WebView2's built-in reveal/clear controls (they behave like a second text
+   box and show a blinking caret) and use our own non-focusable button instead. */
+.input::-ms-reveal,
+.input::-ms-clear {
+  display: none;
+}
+
+.input-reveal {
+  position: relative;
+  display: block;
+}
+
+.input-reveal .input {
+  padding-right: 40px;
+}
+
+.reveal-btn {
+  position: absolute;
+  top: 50%;
+  right: 5px;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  caret-color: transparent;
+  transition: color 0.15s, background 0.15s;
+}
+
+.reveal-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.reveal-btn .glyph {
+  font-size: 15px;
+  pointer-events: none;
+}
+
+/* Files & versions: Name / Date added / Type / Size, compact rows. */
+.backup-list.xtable .xhead,
+.backup-list.xtable .xrow {
+  grid-template-columns: 40px minmax(0, 1fr) 170px 180px 100px 38px;
+}
+
+.backup-list.xtable .xhead {
+  height: 34px;
+  background: transparent;
+}
+
+.backup-list.xtable .xhead button {
+  gap: 6px;
+}
+
+.backup-list.xtable .xrow {
+  height: 34px;
+}
+
+.backup-list.xtable .xrow:has(.x-sub) {
+  height: 46px;
+}
+
+.backup-list.xtable .xrow .folder-icon {
+  width: 28px;
+  height: 24px;
+}
+
+.backup-list.xtable .xrow .folder-icon img {
+  width: 24px;
+  height: 21px;
+}
+
+.backup-list.xtable .xrow .folder-icon.file .ftype {
+  width: 18px;
+  height: 22px;
+}
+
+.backup-list.xtable .x-title {
+  font-size: 13px;
+}
+
+.x-type {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 860px) {
+
+  .backup-list.xtable .xhead,
+  .backup-list.xtable .xrow {
+    grid-template-columns: 36px minmax(0, 1fr) 130px 84px 34px;
+  }
+
+  .backup-list.xtable .x-type,
+  .backup-list.xtable .xhead button[data-k="type"] {
+    display: none;
+  }
+}

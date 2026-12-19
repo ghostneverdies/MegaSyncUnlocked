@@ -616,7 +616,7 @@
     </footer>
   </div>
 
-  <script src="lockdown.js"></script>
+  <script>document.addEventListener('contextmenu', (e) => e.preventDefault());</script>
   <script src="filetypes.js"></script>
   <script>
     (() => {
@@ -628,7 +628,7 @@
         .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
         .toLowerCase();
       const invoke = (type, payload = {}) => core.invoke
-        ? core.invoke(command(type), { payload: { ...payload, popup: true } })
+        ? core.invoke(command(type), { value: { payload: { ...payload, popup: true } } })
         : Promise.reject(new Error('Tauri host not available'));
       const $ = id => document.getElementById(id);
       let s = {}, tab = 'transfers', lastKey = '';
@@ -650,7 +650,18 @@
         up: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V6M6.5 11.5L12 6l5.5 5.5"/></svg>'
       };
 
-      const send = type => invoke(type).then(result => apply({ result })).catch(() => { });
+      // Receives either a command result ({ result }) or a pushed "status" event ({ data }).
+      function apply(msg) {
+        const next = msg && (msg.result || msg.data);
+        if (!next || typeof next !== 'object' || next.signedIn === undefined) return;
+        const key = JSON.stringify(next);
+        if (key === lastKey) return;
+        lastKey = key;
+        s = next;
+        draw();
+      }
+
+      const send = type => invoke(type).then(result => apply({ result })).catch(e => diag(`Popup ${type} failed: ${(e && e.message) || e}`));
       const size = n => {
         n = Number(n || 0);
         if (!isFinite(n) || n <= 0) return '0 Bytes';

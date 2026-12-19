@@ -8,7 +8,18 @@
     .toLowerCase();
   const invoke = (type, payload = {}, timeoutMs = 30000) => {
     if (!core.invoke) return Promise.reject(new Error('Tauri host not available'));
-    const call = core.invoke(command(type), { payload });
+    // Tauri rejects with the raw value the Rust command returned (a plain string), not an Error,
+    // so `e.message` was undefined and every error toast rendered blank. Normalize it here.
+    const toError = (e) => {
+      if (e instanceof Error) return e;
+      let msg = '';
+      if (typeof e === 'string') msg = e;
+      else if (e && typeof e.message === 'string') msg = e.message;
+      else if (e && typeof e.error === 'string') msg = e.error;
+      else if (e != null) { try { msg = JSON.stringify(e); } catch { msg = String(e); } }
+      return new Error(msg || 'Something went wrong. Check the log for details.');
+    };
+    const call = Promise.resolve(core.invoke(command(type), { value: { payload } })).catch((e) => { throw toError(e); });
     if (!timeoutMs || timeoutMs <= 0) return call;
     return Promise.race([
       call,
@@ -491,12 +502,68 @@
 
   const CHEVRON = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>';
 
+  // --- Files list formatting (Name / Date added / Type / Size) ---
+  // "Date added" is when the newest copy of the item was uploaded to MEGA (the last backup time).
+  function fmtAdded(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleString(undefined, {
+      year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: '2-digit', minute: '2-digit', hour12: false
+    });
+  }
+
+  // Whole KB, one decimal from MB up (662 KB, 57.0 MB, 1.2 GB).
+  function fmtListSize(n) {
+    n = Number(n || 0);
+    if (!isFinite(n) || n <= 0) return '0 B';
+    if (n < 1024) return n + ' B';
+    const kb = Math.round(n / 1024);
+    if (kb < 1024) return kb + ' KB';
+    const units = ['MB', 'GB', 'TB', 'PB'];
+    let v = n / 1024 / 1024, u = 0;
+    while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+    return v.toFixed(1) + ' ' + units[u];
+  }
+
+  const FILE_TYPES = {
+    txt: 'Text document', md: 'Markdown file', log: 'Log file', rtf: 'Rich text document',
+    pdf: 'PDF document', doc: 'Word document', docx: 'Word document', odt: 'OpenDocument text',
+    xls: 'Excel spreadsheet', xlsx: 'Excel spreadsheet', csv: 'CSV file', ods: 'OpenDocument spreadsheet',
+    ppt: 'PowerPoint presentation', pptx: 'PowerPoint presentation',
+    png: 'PNG image', jpg: 'JPEG image', jpeg: 'JPEG image', gif: 'GIF image', webp: 'WebP image',
+    bmp: 'Bitmap image', svg: 'SVG image', ico: 'Icon', tif: 'TIFF image', tiff: 'TIFF image', psd: 'Photoshop document',
+    mp4: 'MP4 video', mkv: 'MKV video', avi: 'AVI video', mov: 'QuickTime video', webm: 'WebM video', wmv: 'WMV video',
+    mp3: 'MP3 audio', wav: 'WAV audio', flac: 'FLAC audio', ogg: 'OGG audio', m4a: 'M4A audio', aac: 'AAC audio',
+    zip: 'ZIP archive', rar: 'RAR archive', '7z': '7-Zip archive', tar: 'TAR archive', gz: 'GZ archive',
+    exe: 'Application', dll: 'Application extension', msi: 'Windows Installer package', sys: 'System file',
+    bat: 'Batch file', cmd: 'Batch file', ps1: 'PowerShell script', sh: 'Shell script', vbs: 'VBScript file',
+    py: 'Python script', js: 'JavaScript file', mjs: 'JavaScript file', ts: 'TypeScript file', jsx: 'JSX file', tsx: 'TSX file',
+    json: 'JSON file', xml: 'XML document', yml: 'YAML file', yaml: 'YAML file', toml: 'TOML file',
+    ini: 'Configuration settings', cfg: 'Configuration file', conf: 'Configuration file',
+    html: 'HTML document', htm: 'HTML document', css: 'CSS file',
+    rs: 'Rust source file', c: 'C source file', h: 'C header file', cpp: 'C++ source file', cs: 'C# source file',
+    java: 'Java source file', go: 'Go source file', rb: 'Ruby script', php: 'PHP file', lua: 'Lua script',
+    iso: 'Disc image file', img: 'Disc image file', vhd: 'Virtual hard disk', vmdk: 'Virtual disk',
+    lnk: 'Shortcut', db: 'Database file', sqlite: 'SQLite database', bak: 'Backup file', tmp: 'Temporary file',
+    ttf: 'TrueType font', otf: 'OpenType font', woff: 'Web font', woff2: 'Web font'
+  };
+
+  function fileTypeLabel(name) {
+    const m = /\.([^.\\/\s]+)$/.exec(String(name || ''));
+    if (!m) return 'File';
+    const ext = m[1].toLowerCase();
+    return FILE_TYPES[ext] || (ext.toUpperCase() + ' file');
+  }
+
   function xCompare(a, b) {
     if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
     const { key, dir } = state.files.sort;
     let r = 0;
     if (key === 'mod') r = (a.modTs || 0) - (b.modTs || 0);
     else if (key === 'size') r = (a.sizeNum || 0) - (b.sizeNum || 0);
+    else if (key === 'type') r = String(a.typeText || '').localeCompare(String(b.typeText || ''), undefined, { sensitivity: 'base' });
     if (key === 'name' || r === 0) {
       const byName = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
       return key === 'name' ? byName * dir : (r !== 0 ? r * dir : byName);
@@ -504,13 +571,15 @@
     return r * dir;
   }
 
-  function xHeadEl(list, sizeLabel) {
+  function xHeadEl(list) {
     const { key, dir } = state.files.sort;
     const h = document.createElement('div');
     h.className = 'xhead';
+    const arrow = dir > 0 ? '↑' : '↓';
+    // The sort arrow sits in the icon column for Name, and after the label for the other columns.
     const btn = (k, label) =>
-      `<button type="button" data-k="${k}" class="${key === k ? 'on' : ''}">${label}<i>${key === k ? (dir > 0 ? '↑' : '↓') : CHEVRON}</i></button>`;
-    h.innerHTML = `<span class="xh-icon"><span class="glyph">${window.ic ? window.ic('file') : ''}</span></span>${btn('name', 'Name')}${btn('mod', 'Modified')}${btn('size', sizeLabel || 'Size')}<span></span>`;
+      `<button type="button" data-k="${k}" class="${key === k ? 'on' : ''}">${label}${k !== 'name' && key === k ? `<i>${arrow}</i>` : ''}</button>`;
+    h.innerHTML = `<span class="xh-icon">${key === 'name' ? arrow : ''}</span>${btn('name', 'Name')}${btn('mod', 'Date added')}${btn('type', 'Type')}${btn('size', 'Size')}<span></span>`;
     h.addEventListener('click', (e) => {
       const b = e.target.closest('button[data-k]');
       if (!b) return;
@@ -534,7 +603,8 @@
         <span class="x-title" title="${esc(it.title || it.name)}">${esc(it.name)}</span>
         ${it.sub ? `<span class="x-sub" title="${esc(it.sub)}">${esc(it.sub)}</span>` : ''}
       </div>
-      <div class="x-mod">${esc(fmtModified(it.modIso))}</div>
+      <div class="x-mod">${esc(fmtAdded(it.modIso))}</div>
+      <div class="x-type">${esc(it.typeText || '')}</div>
       <div class="x-size">${esc(it.sizeText || '')}</div>
       ${it.onMenu || (it.details && it.kind === 'folder')
         ? `<button class="icon-btn x-menu" data-act="menu" title="${esc(it.menuTitle || 'Actions')}" aria-label="${esc(it.menuTitle || 'Actions')}"><span class="glyph">${window.ic ? window.ic('more') : '⋯'}</span></button>`
@@ -564,11 +634,8 @@
     state.files.xitems = items;
     list.classList.add('xtable');
     const sorted = items.slice().sort(xCompare);
-    const allFolders = items.length > 0 && items.every((i) => i.kind === 'folder');
-    const allFiles = items.length > 0 && items.every((i) => i.kind === 'file');
-    const sizeLabel = allFolders ? 'Folder size' : allFiles ? 'File size' : 'Size';
     const frag = document.createDocumentFragment();
-    frag.appendChild(xHeadEl(list, sizeLabel));
+    frag.appendChild(xHeadEl(list));
     sorted.forEach((it) => frag.appendChild(xRowEl(it)));
     if (extraFoot) frag.appendChild(extraFoot);
     list.replaceChildren(frag);
@@ -581,7 +648,7 @@
       kind: 'folder', name: o.name, title: o.title, sub: o.sub,
       icon: folderIcon(n > 0 || o.full),
       modIso: o.modIso, modTs: o.modIso ? new Date(o.modIso).getTime() : 0,
-      sizeText: fmtBytes(bytes), sizeNum: bytes,
+      sizeText: fmtListSize(bytes), sizeNum: bytes, typeText: 'Folder',
       tip: 'Double-click to open', onOpen: o.onOpen, onMenu: o.onMenu, menuTitle: 'Folder actions',
       details: o.details
     };
@@ -592,7 +659,7 @@
       kind: 'file', name: o.name, title: o.title, sub: o.sub,
       icon: fileGlyph(o.name),
       modIso: o.modIso, modTs: o.modIso ? new Date(o.modIso).getTime() : 0,
-      sizeText: fmtBytes(o.size), sizeNum: Number(o.size) || 0,
+      sizeText: fmtListSize(o.size), sizeNum: Number(o.size) || 0, typeText: fileTypeLabel(o.name),
       tip: 'Double-click for version history', onOpen: o.onOpen, onMenu: o.onOpen, menuTitle: 'Version history'
     };
   }
@@ -998,7 +1065,13 @@
   }
 
   async function removeFolder(folder) {
-    if (!confirm(`Remove "${folder.localPath}" from the backup list? Existing MEGA versions are kept.`)) return;
+    const sure = await askConfirm({
+      title: 'Remove from backup?',
+      text: `"${folder.localPath}" will be removed from the backup list. Existing MEGA versions are kept.`,
+      okText: 'Remove from backup',
+      danger: true
+    });
+    if (!sure) return;
     try {
       applyStatus(await post('app.removeFolder', { id: folder.id }));
       resetFilesRoot();
@@ -1384,7 +1457,6 @@
     set('setExcludeFolders', (s.excludeFolders || []).join(', '));
     set('setExcludePatterns', (s.excludePatterns || []).join(', '));
     check('setBackupExeDll', s.backupExeDll);
-    check('setKeepCurrentCopy', s.keepCurrentCopy !== false);
     check('setStartMinimized', s.startMinimized);
     check('setStartWithWindows', s.startWithWindows);
   }
@@ -1414,7 +1486,6 @@
       maxConcurrentUploads: num('setConcurrency', 2),
       remoteRoot: ($('#setRemoteRoot') || {}).value?.trim() || '/Apps/MegaSyncUnlocked',
       backupExeDll: checked('setBackupExeDll'),
-      keepCurrentCopy: checked('setKeepCurrentCopy'),
       startMinimized: checked('setStartMinimized'),
       startWithWindows: checked('setStartWithWindows'),
       excludeFolders: splitList(($('#setExcludeFolders') || {}).value),
@@ -1543,6 +1614,36 @@
     });
   }
 
+  // In-app replacement for window.confirm(): same look as the other dialogs, never a browser popup.
+  function askConfirm({ title, text, okText = 'OK', danger = false } = {}) {
+    return new Promise((resolve) => {
+      const modal = $('#confirmModal');
+      if (!modal) { resolve(false); return; }
+      setText($('#confirmTitle'), title || 'Are you sure?');
+      setText($('#confirmText'), text || '');
+      const ok = $('#confirmOk');
+      const cancel = $('#confirmCancel');
+      ok.textContent = okText;
+      ok.className = 'btn ' + (danger ? 'danger' : 'primary');
+      modal.hidden = false;
+      const finish = (value) => {
+        modal.hidden = true;
+        document.removeEventListener('keydown', onKey, true);
+        ok.onclick = cancel.onclick = modal.onclick = null;
+        resolve(value);
+      };
+      const onKey = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+      };
+      document.addEventListener('keydown', onKey, true);
+      ok.onclick = () => finish(true);
+      cancel.onclick = () => finish(false);
+      modal.onclick = (e) => { if (e.target === modal) finish(false); };
+      // Destructive actions start on Cancel so a stray Enter can't confirm them.
+      requestAnimationFrame(() => (danger ? cancel : ok).focus());
+    });
+  }
+
   async function handleCloseRequest() {
     if (!state.dirty) { post('app.confirmClose').catch(() => { }); return; }
     const choice = await askUnsaved('Save changes before closing?', 'Your settings have unsaved changes. Save them before closing the window?');
@@ -1564,6 +1665,7 @@
     const password = $('#loginPassword').value;
     if (!email || !password) { toast('Enter email and password.', 'error'); return; }
     const btn = $('#btnLogin');
+    if (btn.disabled) return;
     btn.disabled = true;
     try {
       applyStatus(await post('app.login', { email, password }));
@@ -1581,6 +1683,7 @@
     const email = $('#sessionEmail').value.trim();
     if (!session) { toast('Paste a session token.', 'error'); return; }
     const btn = $('#btnLoginSession');
+    if (btn.disabled) return;
     btn.disabled = true;
     try {
       applyStatus(await post('app.loginSession', { session, email }));
@@ -2110,6 +2213,7 @@
     // Global status events are sanitized for the tray popup; only the host-targeted event has the
     // full account payload needed by the main window.
     onEvent('status', (s) => { if (s && s.hostTarget === 'main') applyStatus(s); });
+    onEvent('update.state', (r) => applyUpdateState(r));
     onEvent('navigate', async (d) => {
       if (!d) return;
       if (d.action === 'sessionExpired') { state.sessionNoticed = true; showSessionExpired(state.status); return; }
@@ -2206,6 +2310,42 @@
 
     on('#btnLogin', 'click', login);
     on('#btnLoginSession', 'click', loginSession);
+
+    // Show/hide password. mousedown is cancelled so the input keeps focus and its caret.
+    const revealBtn = $('#btnRevealPw');
+    if (revealBtn) {
+      revealBtn.addEventListener('mousedown', (e) => e.preventDefault());
+      revealBtn.addEventListener('click', () => {
+        const input = $('#loginPassword');
+        const show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        revealBtn.title = revealBtn.ariaLabel = show ? 'Hide password' : 'Show password';
+        revealBtn.firstElementChild.innerHTML = show ? '&#xED1A;' : '&#xE7B3;';
+        input.focus();
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+      });
+    }
+
+    // Enter submits the sign-in form that is showing (Shift+Enter still adds a newline in the token box).
+    const submitOnEnter = (sel, handler, needsShiftCheck) => {
+      const el = $(sel);
+      if (!el) return;
+      el.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing) return;
+        if (needsShiftCheck && e.shiftKey) return;
+        e.preventDefault();
+        handler();
+      });
+    };
+    submitOnEnter('#loginPassword', login);
+    submitOnEnter('#loginEmail', () => {
+      if ($('#loginPassword').value) login(); else $('#loginPassword').focus();
+    });
+    submitOnEnter('#sessionToken', loginSession, true);
+    submitOnEnter('#sessionEmail', () => {
+      if ($('#sessionToken').value.trim()) loginSession(); else $('#sessionToken').focus();
+    });
     on('#btnLogout', 'click', logout);
     on('#btnUpgrade', 'click', upgradeStorage);
     on('#btnUpgradeBanner', 'click', upgradeStorage);

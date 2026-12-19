@@ -21,16 +21,19 @@
         "decorations": false,
         "theme": "Dark",
         "shadow": true,
-        "center": true
+        "center": true,
+        "devtools": false,
+        "browserAcceleratorKeys": false,
+        "backgroundColor": "#0f1115"
       },
       {
         "label": "tray",
         "title": "MegaSyncUnlocked menu",
         "url": "tray.html",
-        "width": 280,
-        "height": 330,
-        "minWidth": 280,
-        "minHeight": 330,
+        "width": 240,
+        "height": 262,
+        "minWidth": 240,
+        "minHeight": 262,
         "resizable": false,
         "fullscreen": false,
         "decorations": false,
@@ -40,7 +43,9 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "visible": false,
-        "center": false
+        "center": false,
+        "devtools": false,
+        "browserAcceleratorKeys": false
       },
       {
         "label": "popup",
@@ -59,7 +64,9 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "visible": false,
-        "center": false
+        "center": false,
+        "devtools": false,
+        "browserAcceleratorKeys": false
       }
     ],
     "security": {

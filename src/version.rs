@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::db::{Db, FileRow, SnapshotRecord, VersionRow, WatchedFolderRow};
 use crate::mega::MegaClient;
 use crate::settings::AppSettings;
-use crate::util::{normalize_rel, now_iso, parse_iso, remote_dirs, safe_join, sanitize_name, sha256_file, short_hash, version_name};
+use crate::util::{normalize_rel, now_iso, parse_iso, remote_dirs, safe_join, sha256_file, short_hash, version_name};
 
 #[derive(Clone, Copy)]
 pub enum SnapshotReason {
@@ -45,7 +45,7 @@ pub async fn create_snapshot(
     let size = meta.len() as i64;
     let modified = DateTime::<Utc>::from(meta.modified()?);
     let now = Utc::now();
-    let (history_dir, current_dir) = remote_dirs(&folder.remote_root, &file.rel_path);
+    let (history_dir, _) = remote_dirs(&folder.remote_root, &file.rel_path);
     let name = version_name(now, &hash, &file.rel_path);
 
     let mut is_daily = matches!(reason, SnapshotReason::Daily);
@@ -59,19 +59,9 @@ pub async fn create_snapshot(
 
     mega.upload_file(&history_dir, &name, local_path, modified).await?;
 
-    if settings.keep_current_copy {
-        let current_name = sanitize_name(file.rel_path.rsplit(['/', '\\']).next().unwrap_or(&file.rel_path));
-        mega.upload_file_replace(&current_dir, &current_name, local_path, modified)
-            .await?;
-    }
-
     let after = std::fs::metadata(local_path)?;
     if after.len() != size as u64 || DateTime::<Utc>::from(after.modified()?) != modified {
         let _ = mega.delete_file(&format!("{}/{}", history_dir.trim_end_matches('/'), name)).await;
-        if settings.keep_current_copy {
-            let current_name = sanitize_name(file.rel_path.rsplit(['/', '\\']).next().unwrap_or(&file.rel_path));
-            let _ = mega.delete_file(&format!("{}/{}", current_dir.trim_end_matches('/'), current_name)).await;
-        }
         return Err(anyhow!("File changed during upload"));
     }
 
@@ -88,10 +78,8 @@ pub async fn create_snapshot(
     updated.state = "Synced".to_string();
     updated.deleted_local_utc = None;
     updated.updated_utc = Some(now_iso());
-    if settings.keep_current_copy {
-        let current_name = sanitize_name(file.rel_path.rsplit(['/', '\\']).next().unwrap_or(&file.rel_path));
-        updated.remote_current_node_id = Some(format!("{}/{}", current_dir.trim_end_matches('/'), current_name));
-    }
+    // Only one copy per change is stored (the version in History); no separate "current" copy.
+    updated.remote_current_node_id = None;
 
     let version = VersionRow {
         id: 0,

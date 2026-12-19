@@ -111,20 +111,33 @@ impl MegaClient {
 
     pub async fn login(&self, email: &str, password: &str) -> anyhow::Result<()> {
         let mut client = Self::new_client()?;
-        client
-            .login(email, password, None)
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
-        let session = client
-            .serialize_session()
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+        if let Err(e) = client.login(email, password, None).await {
+            let friendly = Self::friendly_login_error(&e);
+            logger::log("error", &format!("MEGA login failed: {} ({})", friendly, e), Some(email));
+            if matches!(e, mega::Error::MaxRetriesReached) {
+                // mega-rs hides why every attempt failed; ask MEGA directly and log the answer.
+                let probe = Self::probe_mega_api(email).await;
+                logger::log("error", &format!("MEGA API probe: {}", probe), None);
+                return Err(anyhow!("{} Details: {}", friendly, probe));
+            }
+            return Err(anyhow!(friendly));
+        }
+        let session = match client.serialize_session().await {
+            Ok(s) => s,
+            Err(e) => {
+                logger::log("error", &format!("MEGA login succeeded but the session could not be serialized: {}", e), Some(email));
+                return Err(anyhow!("Signed in, but the session could not be read: {}", e));
+            }
+        };
         {
             let mut credentials = self.credentials.lock().await;
             credentials.email = Some(email.to_string());
             credentials.password = Some(password.to_string());
             credentials.session = Some(session);
-            Self::save_credentials(&credentials)?;
+            // Failing to persist credentials (e.g. DPAPI trouble) must not undo a successful login.
+            if let Err(e) = Self::save_credentials(&credentials) {
+                logger::log("warn", &format!("Signed in, but could not save credentials for next launch: {}", e), None);
+            }
         }
         *self.expired.lock().await = false;
         *self.inner.lock().await = Some(client);
@@ -132,17 +145,61 @@ impl MegaClient {
         Ok(())
     }
 
+    /// Sends the plain (password-free) prelogin request straight to MEGA and describes the outcome.
+    /// mega-rs retries silently and only reports "maximum retries", which hides whether the cause is
+    /// the network, TLS, an HTTP status, or a MEGA error code.
+    async fn probe_mega_api(email: &str) -> String {
+        let body = serde_json::json!([{ "a": "us0", "user": email.to_lowercase() }]);
+        let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build() {
+            Ok(c) => c,
+            Err(e) => return format!("could not build HTTP client: {}", e),
+        };
+        match client.post("https://g.api.mega.co.nz/cs?id=0").json(&body).send().await {
+            Err(e) => format!("request failed before reaching MEGA: {}", e),
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let text: String = text.chars().take(300).collect();
+                format!("HTTP {} from MEGA, body: {}", status, text)
+            }
+        }
+    }
+
+    /// Turn mega-rs errors into something a person can act on.
+    fn friendly_login_error(e: &mega::Error) -> String {
+        use mega::ErrorCode;
+        match e {
+            mega::Error::MegaError { code, .. } => match code {
+                ErrorCode::ENOENT => "Incorrect email or password.".to_string(),
+                ErrorCode::EARGS => "MEGA rejected the request. Check that the email address is valid.".to_string(),
+                ErrorCode::EMFAREQUIRED => "This account has two-factor authentication enabled, which this app does not support yet.".to_string(),
+                ErrorCode::EBLOCKED => "This MEGA account is blocked.".to_string(),
+                ErrorCode::ERATELIMIT | ErrorCode::ETOOMANY | ErrorCode::EAGAIN => {
+                    "MEGA is rate limiting sign-ins. Wait a few minutes and try again.".to_string()
+                }
+                ErrorCode::ETEMPUNAVAIL => "MEGA is temporarily unavailable. Try again shortly.".to_string(),
+                other => format!("MEGA refused the sign-in: {}.", other),
+            },
+            mega::Error::ReqwestError { .. } => {
+                format!("Could not reach MEGA. Check your internet connection. ({})", e)
+            }
+            other => format!("Sign-in failed: {}", other),
+        }
+    }
+
     pub async fn login_session(&self, session: &str, email: Option<&str>) -> anyhow::Result<()> {
         let mut client = Self::new_client()?;
-        client
-            .resume_session(session)
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+        if let Err(e) = client.resume_session(session).await {
+            logger::log("error", &format!("Session sign-in failed: {}", e), None);
+            return Err(anyhow!("That session token was not accepted: {}", e));
+        }
         {
             let mut credentials = self.credentials.lock().await;
             credentials.email = email.map(str::to_string).or_else(|| credentials.email.clone());
             credentials.session = Some(session.to_string());
-            Self::save_credentials(&credentials)?;
+            if let Err(e) = Self::save_credentials(&credentials) {
+                logger::log("warn", &format!("Signed in, but could not save the session for next launch: {}", e), None);
+            }
         }
         *self.expired.lock().await = false;
         *self.inner.lock().await = Some(client);
@@ -385,33 +442,6 @@ impl MegaClient {
             .filter_map(|h| nodes.get_node_by_handle(h))
             .find(|n| n.name() == name)
             .map(|n| n.handle().to_string()))
-    }
-
-    pub async fn upload_file_replace(
-        &self,
-        remote_dir: &str,
-        name: &str,
-        local_path: &Path,
-        modified: DateTime<Utc>,
-    ) -> anyhow::Result<u64> {
-        let existing = {
-            let guard = self.inner.lock().await;
-            let client = guard.as_ref().context("Sign in to MEGA before backing up files")?;
-            Self::find_child_handle(client, remote_dir, name).await?
-        };
-        let size = self.upload_file(remote_dir, name, local_path, modified).await?;
-        if let Some(handle) = existing {
-            let guard = self.inner.lock().await;
-            let client = guard.as_ref().context("Sign in to MEGA")?;
-            let nodes = client
-                .fetch_own_nodes()
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
-            if let Some(node) = nodes.get_node_by_handle(&handle) {
-                let _ = client.delete_node(node).await;
-            }
-        }
-        Ok(size)
     }
 
     pub async fn download_file(&self, remote_path: &str, local_path: &Path) -> anyhow::Result<()> {

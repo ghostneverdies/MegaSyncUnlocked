@@ -387,16 +387,6 @@
                   <span class="field-help">Where backups are stored in MEGA.</span>
                 </label>
                 <label class="toggle-field">
-                  <input id="setKeepCurrentCopy" type="checkbox" class="toggle-input" />
-                  <span class="toggle-ui"></span>
-                  <span class="toggle-text">
-                    <span class="field-label">Keep a browsable current copy in MEGA</span>
-                    <span class="field-help">Every change is always saved as a version. This extra plain copy lets you
-                      browse files on mega.io but doubles uploads and storage. Turn it off for faster backups of many
-                      small files.</span>
-                  </span>
-                </label>
-                <label class="toggle-field">
                   <input id="setBackupExeDll" type="checkbox" class="toggle-input" />
                   <span class="toggle-ui"></span>
                   <span class="toggle-text">
@@ -479,8 +469,12 @@
                 </label>
                 <label class="field">
                   <span class="field-label">Password</span>
-                  <input id="loginPassword" class="input" type="password" autocomplete="current-password"
-                    placeholder="MEGA password" />
+                  <span class="input-reveal">
+                    <input id="loginPassword" class="input" type="password" autocomplete="current-password"
+                      placeholder="MEGA password" />
+                    <button type="button" class="reveal-btn" id="btnRevealPw" tabindex="-1"
+                      aria-label="Show password" title="Show password"><span class="glyph">&#xE7B3;</span></button>
+                  </span>
                 </label>
                 <button class="btn primary" id="btnLogin"><span class="glyph">&#xE785;</span><span>Sign
                     in</span></button>
@@ -626,8 +620,24 @@
     </div>
   </div>
 
+  <div class="modal-scrim" id="confirmModal" hidden>
+    <div class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle"
+      aria-describedby="confirmText">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <div class="modal-title" id="confirmTitle">Are you sure?</div>
+          <div class="modal-sub" id="confirmText"></div>
+        </div>
+      </div>
+      <div class="modal-foot confirm-actions">
+        <button class="btn subtle" id="confirmCancel">Cancel</button>
+        <button class="btn primary" id="confirmOk">OK</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-wrap" id="toastWrap" aria-live="polite"></div>
-  <script src="lockdown.js"></script>
+  <script>document.addEventListener('contextmenu', (e) => e.preventDefault());</script>
   <script src="icons.js"></script>
   <script src="filetypes.js"></script>
   <script src="app.js"></script>

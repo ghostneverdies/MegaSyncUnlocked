@@ -295,6 +295,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
                 }
             });
         }
+        // Re-apply the DWM border preference on every focus change of the main window; the stray
+        // light frame shows up when the window is unfocused.
+        WindowEvent::Focused(_) if window.label() == "main" => crate::border::apply_window(window),
         _ => {}
     }
 }

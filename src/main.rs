@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod border;
 mod commands;
 mod db;
 mod logger;
@@ -81,6 +82,9 @@ fn main() {
             tray::setup(app.handle())?;
             if let Some(popup) = app.get_webview_window("popup") {
                 let _ = popup.hide();
+            }
+            if let Some(main) = app.get_webview_window("main") {
+                border::apply(&main);
             }
             Ok(())
         })

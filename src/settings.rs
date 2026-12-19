@@ -20,8 +20,6 @@ pub struct AppSettings {
     pub exclude_patterns: Vec<String>,
     pub recycle_days: u32,
     pub backup_exe_dll: bool,
-    #[serde(default = "default_true")]
-    pub keep_current_copy: bool,
     #[serde(default)]
     pub last_update_check_utc: Option<String>,
     #[serde(default)]
@@ -32,10 +30,6 @@ pub struct AppSettings {
     pub update_installer_url: Option<String>,
     #[serde(default)]
     pub update_portable_url: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for AppSettings {
@@ -64,7 +58,6 @@ impl Default for AppSettings {
             ],
             recycle_days: 7,
             backup_exe_dll: true,
-            keep_current_copy: true,
             last_update_check_utc: None,
             update_version: None,
             update_release_url: None,
