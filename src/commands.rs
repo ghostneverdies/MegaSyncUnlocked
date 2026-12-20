@@ -188,6 +188,15 @@ pub async fn app_list_entries(value: Value, state: State<'_, AppState>) -> Resul
 }
 
 #[tauri::command]
+pub async fn app_delete_entry(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
+    let folder_id = i64_field(&value, "folderId").context("A folder id is required").map_err(err)?;
+    let kind = string_field(&value, "kind").unwrap_or_default();
+    let rel = string_field(&value, "relPath").unwrap_or_default();
+    state.engine.delete_entry(folder_id, &kind, &rel).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn app_list_files(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
     require_signin(&state).await?;
     let id = i64_field(&value, "folderId").context("A folder id is required").map_err(err)?;

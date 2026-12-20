@@ -58,7 +58,7 @@
     settingsBaseline: null,
     dirty: false,
     unsavedOpen: false,
-    files: { folderId: null, folder: null, prefix: '', crumbs: [], token: 0, sig: '', back: [], fwd: [], sort: { key: 'name', dir: 1 }, xitems: [] },
+    files: { folderId: null, folder: null, prefix: '', crumbs: [], token: 0, sig: '', back: [], fwd: [], sort: { key: 'name', dir: 1 }, xitems: [], xfoot: null, view: (() => { try { return localStorage.getItem('filesView') === 'grid' ? 'grid' : 'list'; } catch { return 'list'; } })() },
     search: { query: '', active: false, token: 0, timer: 0 },
     activitySig: '',
     rowMenu: null,
@@ -234,6 +234,31 @@
     }, ms);
   }
 
+
+  function setupSidebarToggle() {
+    const shell = $('.shell');
+    const btn = $('#sideToggle');
+    if (!shell || !btn) return;
+    const apply = (collapsed, persist) => {
+      shell.classList.toggle('side-collapsed', collapsed);
+      const label = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+      btn.setAttribute('aria-expanded', String(!collapsed));
+      // Labels are hidden in the icon rail, so show them as tooltips.
+      $$('#mainNav .nav-item').forEach((item) => {
+        const text = item.querySelector('span:not(.glyph)');
+        item.title = collapsed && text ? text.textContent.trim() : '';
+      });
+      if (persist) { try { localStorage.setItem('sidebarCollapsed', collapsed ? '1' : '0'); } catch { /* storage unavailable */ } }
+      requestAnimationFrame(moveNavGlider);
+    };
+    let saved = false;
+    try { saved = localStorage.getItem('sidebarCollapsed') === '1'; } catch { /* storage unavailable */ }
+    apply(saved, false);
+    btn.addEventListener('click', () => apply(!shell.classList.contains('side-collapsed'), true));
+    shell.addEventListener('transitionend', (e) => { if (e.target === shell) moveNavGlider(); });
+  }
 
   function setupNavGlider() {
     const nav = $('#mainNav');
@@ -586,7 +611,7 @@
       const k = b.dataset.k;
       if (state.files.sort.key === k) state.files.sort.dir *= -1;
       else state.files.sort = { key: k, dir: k === 'name' ? 1 : -1 };
-      renderX(list, state.files.xitems);
+      renderX(list, state.files.xitems, state.files.xfoot);
     });
     return h;
   }
@@ -609,36 +634,75 @@
       ${it.onMenu || (it.details && it.kind === 'folder')
         ? `<button class="icon-btn x-menu" data-act="menu" title="${esc(it.menuTitle || 'Actions')}" aria-label="${esc(it.menuTitle || 'Actions')}"><span class="glyph">${window.ic ? window.ic('more') : '⋯'}</span></button>`
         : '<span></span>'}`;
-    const mb = row.querySelector('[data-act="menu"]');
+    wireX(row, it);
+    return row;
+  }
+
+  // Shared by list rows and grid cards: menu button, selection, open, and keyboard shortcuts.
+  function wireX(el, it) {
+    const mb = el.querySelector('[data-act="menu"]');
     if (mb) mb.addEventListener('click', (e) => {
       e.stopPropagation();
       if (it.details && it.kind === 'folder') openFolderMenu(e.currentTarget, it.details, !!it.details.root);
       else it.onMenu(e.currentTarget);
     });
-    row.addEventListener('click', (e) => {
+    el.addEventListener('click', (e) => {
       if (e.target.closest('button')) return;
-      row.parentElement && row.parentElement.querySelectorAll('.xrow.sel').forEach(x => x.classList.remove('sel'));
-      row.classList.add('sel');
+      el.parentElement && el.parentElement.querySelectorAll('.xrow.sel, .xcard.sel').forEach(x => x.classList.remove('sel'));
+      el.classList.add('sel');
     });
-    if (it.onOpen) {
-      row.addEventListener('dblclick', (e) => { if (!e.target.closest('button')) it.onOpen(); });
-      row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); it.onOpen(); }
-      });
-    }
-    return row;
+    if (it.onOpen) el.addEventListener('dblclick', (e) => { if (!e.target.closest('button')) it.onOpen(); });
+    el.addEventListener('keydown', (e) => {
+      if (e.target.closest('button') && e.target !== el) return;
+      if (e.key === 'Enter' && it.onOpen) { e.preventDefault(); it.onOpen(); }
+      else if (e.key === 'Delete' && it.onDelete) { e.preventDefault(); it.onDelete(); }
+    });
+  }
+
+  function xCardEl(it) {
+    const card = document.createElement('div');
+    card.className = 'xcard ' + it.kind;
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
+    card.title = [it.title || it.name, it.typeText, it.sizeText].filter(Boolean).join(' \u00B7 ');
+    const hasMenu = it.onMenu || (it.details && it.kind === 'folder');
+    card.innerHTML = `
+      ${hasMenu ? `<button class="icon-btn x-menu xcard-menu" data-act="menu" title="${esc(it.menuTitle || 'Actions')}" aria-label="${esc(it.menuTitle || 'Actions')}"><span class="glyph">${window.ic ? window.ic('more') : '\u22EF'}</span></button>` : ''}
+      <div class="xcard-icon">${it.icon}</div>
+      <div class="xcard-name">${esc(it.cardName || it.name)}</div>
+      <div class="xcard-meta">${esc(it.sizeText || '')}</div>`;
+    wireX(card, it);
+    return card;
   }
 
   function renderX(list, items, extraFoot) {
     if (!list) return;
     state.files.xitems = items;
-    list.classList.add('xtable');
+    state.files.xfoot = extraFoot || null;
+    const grid = state.files.view === 'grid';
+    list.classList.toggle('xtable', !grid);
+    list.classList.toggle('grid', grid);
     const sorted = items.slice().sort(xCompare);
     const frag = document.createDocumentFragment();
-    frag.appendChild(xHeadEl(list));
-    sorted.forEach((it) => frag.appendChild(xRowEl(it)));
+    if (!grid) frag.appendChild(xHeadEl(list));
+    sorted.forEach((it) => frag.appendChild(grid ? xCardEl(it) : xRowEl(it)));
     if (extraFoot) frag.appendChild(extraFoot);
     list.replaceChildren(frag);
+  }
+
+  function setFilesView(view, persist) {
+    state.files.view = view === 'grid' ? 'grid' : 'list';
+    [['#viewList', 'list'], ['#viewGrid', 'grid']].forEach(([sel, v]) => {
+      const b = $(sel);
+      if (!b) return;
+      b.classList.toggle('on', state.files.view === v);
+      b.setAttribute('aria-pressed', String(state.files.view === v));
+    });
+    if (persist) { try { localStorage.setItem('filesView', state.files.view); } catch { /* storage unavailable */ } }
+    const list = $('#backupList');
+    if (list && state.files.xitems.length && (list.classList.contains('xtable') || list.classList.contains('grid'))) {
+      renderX(list, state.files.xitems, state.files.xfoot);
+    }
   }
 
   function xFolderItem(o) {
@@ -650,7 +714,7 @@
       modIso: o.modIso, modTs: o.modIso ? new Date(o.modIso).getTime() : 0,
       sizeText: fmtListSize(bytes), sizeNum: bytes, typeText: 'Folder',
       tip: 'Double-click to open', onOpen: o.onOpen, onMenu: o.onMenu, menuTitle: 'Folder actions',
-      details: o.details
+      details: o.details, onDelete: o.onDelete, cardName: o.cardName
     };
   }
 
@@ -660,7 +724,8 @@
       icon: fileGlyph(o.name),
       modIso: o.modIso, modTs: o.modIso ? new Date(o.modIso).getTime() : 0,
       sizeText: fmtListSize(o.size), sizeNum: Number(o.size) || 0, typeText: fileTypeLabel(o.name),
-      tip: 'Double-click for version history', onOpen: o.onOpen, onMenu: o.onOpen, menuTitle: 'Version history'
+      tip: 'Double-click for version history', onOpen: o.onOpen, menuTitle: 'File actions', onDelete: o.onDelete,
+      onMenu: (anchor) => openFileMenu(anchor, { onVersions: o.onOpen, onDelete: o.onDelete })
     };
   }
 
@@ -673,7 +738,7 @@
     state.files.sig = sig;
     if (!folders.length) {
       setText($('#backupSub'), 'No backed up folders yet');
-      list.classList.remove('xtable');
+      list.classList.remove('xtable', 'grid');
       list.replaceChildren(emptyState('folder', 'No backed up folders', 'Add a folder or disk to start backing it up to MEGA.'));
       return;
     }
@@ -684,7 +749,7 @@
     renderX(list, folders.map((f) => {
       const details = { folder: f, prefix: '', label: shortName(f.localPath), root: true };
       return xFolderItem({
-        name: f.localPath, title: f.localPath, fileCount: f.fileCount, size: f.totalSize, modIso: f.lastSnapshotUtc,
+        name: f.localPath, cardName: shortName(f.localPath), title: f.localPath, fileCount: f.fileCount, size: f.totalSize, modIso: f.lastSnapshotUtc,
         sub: f.enabled === false ? 'Not linked on this PC \u2014 open \u22EF and choose \u201CRelocate folder\u201D' : undefined,
         details,
         onOpen: () => openFolder(f, '', [
@@ -727,7 +792,7 @@
     const fileTotal = Array.isArray(res) ? 0 : (Number(res && res.fileTotal) || files.length);
     if (!rows.length && !files.length) {
       setText($('#backupSub'), 'Nothing backed up here yet');
-      list.classList.remove('xtable');
+      list.classList.remove('xtable', 'grid');
       list.replaceChildren(emptyState('folder', 'This folder is empty',
         'No files have been backed up from this folder yet. If a scan is running they will show up shortly.'));
       return;
@@ -739,11 +804,13 @@
       return xFolderItem({
         name: r.name, title: filesPath(r.prefix), fileCount: r.fileCount, size: r.size, modIso: r.lastSnapshotUtc,
         details,
+        onDelete: () => deleteEntry({ folderId: state.files.folder.id, kind: 'folder', relPath: r.prefix, name: r.name }),
         onOpen: () => openFolder(state.files.folder, r.prefix, [...state.files.crumbs, { label: r.name, prefix: r.prefix }])
       });
     });
     const fileItems = files.map((f) => xFileItem({
       name: f.name, title: f.relPath, size: f.size, modIso: f.lastSnapshotUtc,
+      onDelete: () => deleteEntry({ folderId: state.files.folder.id, kind: 'file', relPath: f.relPath, name: f.name }),
       onOpen: () => openVersions({ folder: state.files.folder, prefix: f.prefix || '', fileId: f.fileId, label: f.name, path: f.relPath }, 'versions')
     }));
 
@@ -871,9 +938,11 @@
     const folderDetails = { folderId: item.folderId, prefix: item.prefix || '', label: name, path: item.relPath };
     if (owner) folderDetails.folder = owner;
     const it = kind === 'folder'
-      ? xFolderItem({ name, title: item.relPath, sub: context, fileCount: item.fileCount, size: item.size, modIso: item.lastSnapshotUtc, onOpen: () => goFolderFromSearch(item), details: folderDetails })
+      ? xFolderItem({ name, title: item.relPath, sub: context, fileCount: item.fileCount, size: item.size, modIso: item.lastSnapshotUtc, onOpen: () => goFolderFromSearch(item), details: folderDetails,
+        onDelete: item.prefix ? () => deleteEntry({ folderId: item.folderId, kind: 'folder', relPath: item.prefix, name }) : undefined })
       : xFileItem({
         name, title: item.relPath, sub: context, size: item.size, modIso: item.lastSnapshotUtc,
+        onDelete: () => deleteEntry({ folderId: item.folderId, kind: 'file', relPath: item.relPath, name }),
         onOpen: () => {
           const folder = (state.status && state.status.folders || []).find(f => f.id === item.folderId);
           if (!folder) { toast('The backup folder for this file was removed.', 'error'); return; }
@@ -891,7 +960,7 @@
     const total = folders.length + files.length;
     if (!total) {
       setText($('#backupSub'), `No matches for “${query}”`);
-      list.classList.remove('xtable');
+      list.classList.remove('xtable', 'grid');
       list.replaceChildren(emptyState('search', 'No matches', `Nothing backed up matches “${query}”. Try a different name or part of a folder path.`));
       return;
     }
@@ -918,13 +987,12 @@
     openFolder(folder, prefix, crumbs);
   }
 
-  function openFolderMenu(anchor, target, isRoot) {
+  function openMenu(anchor, entries) {
     closeFolderMenu();
     const menu = document.createElement('div');
     menu.className = 'row-menu';
     menu.setAttribute('role', 'menu');
-
-    const addItem = (icon, label, cls, fn) => {
+    entries.forEach(({ icon, label, cls, fn }) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = cls || '';
@@ -936,17 +1004,7 @@
         fn();
       });
       menu.appendChild(b);
-    };
-
-    addItem('folder', 'Details', '', () => showFolderDetails(target));
-    if (target.folder) {
-      addItem('clock', 'Rewind&hellip;', '', () => openVersions(target, 'rewind'));
-      addItem('snap', 'Older versions', '', () => openVersions(target, 'versions'));
-      addItem('refresh', 'Update / rescan', '', () => rescanFolder(target.folder));
-      if (isRoot) addItem('folder', 'Relocate folder&hellip;', '', () => relocateFolder(target.folder));
-      if (isRoot) addItem('trash', 'Remove from backup', 'danger', () => removeFolder(target.folder));
-    }
-
+    });
     document.body.appendChild(menu);
     const r = anchor.getBoundingClientRect();
     const w = menu.offsetWidth || 208;
@@ -956,6 +1014,62 @@
     if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
     menu.style.top = top + 'px';
     state.rowMenu = menu;
+  }
+
+  function openFolderMenu(anchor, target, isRoot) {
+    const entries = [{ icon: 'folder', label: 'Details', fn: () => showFolderDetails(target) }];
+    if (target.folder) {
+      entries.push(
+        { icon: 'clock', label: 'Rewind&hellip;', fn: () => openVersions(target, 'rewind') },
+        { icon: 'snap', label: 'Older versions', fn: () => openVersions(target, 'versions') },
+        { icon: 'refresh', label: 'Update / rescan', fn: () => rescanFolder(target.folder) }
+      );
+      if (isRoot) entries.push({ icon: 'folder', label: 'Relocate folder&hellip;', fn: () => relocateFolder(target.folder) });
+      if (isRoot) entries.push({ icon: 'trash', label: 'Remove from backup', cls: 'danger', fn: () => removeFolder(target.folder) });
+    }
+    const folderId = target.folder ? target.folder.id : target.folderId;
+    if (!isRoot && folderId != null && target.prefix) {
+      entries.push({
+        icon: 'trash', label: 'Delete', cls: 'danger',
+        fn: () => deleteEntry({ folderId, kind: 'folder', relPath: target.prefix, name: target.label })
+      });
+    }
+    openMenu(anchor, entries);
+  }
+
+  function openFileMenu(anchor, { onVersions, onDelete }) {
+    const entries = [];
+    if (onVersions) entries.push({ icon: 'snap', label: 'Version history', fn: onVersions });
+    if (onDelete) entries.push({ icon: 'trash', label: 'Delete', cls: 'danger', fn: onDelete });
+    openMenu(anchor, entries);
+  }
+
+  // Deletes a file or sub-folder from this PC (Recycle Bin) and files it in the app's Recycle bin.
+  // MEGA keeps every version until the item is purged from that bin.
+  async function deleteEntry({ folderId, kind, relPath, name }) {
+    const isFolder = kind === 'folder';
+    const sure = await askConfirm({
+      title: `Delete ${isFolder ? 'folder' : 'file'}?`,
+      text: `"${name}"${isFolder ? ' and everything in it' : ''} will be moved to the Recycle Bin on this PC. `
+        + 'Its backed-up versions stay on MEGA and appear in this app\u2019s Recycle bin until you purge them or auto-delete runs.',
+      okText: 'Delete',
+      danger: true
+    });
+    if (!sure) return;
+    try {
+      const r = await post('app.deleteEntry', { folderId, kind, relPath });
+      const n = Number(r && r.deleted) || 0;
+      toast(isFolder ? `Deleted \u201C${name}\u201D (${n} file${n === 1 ? '' : 's'})` : `Deleted \u201C${name}\u201D`, 'success');
+      refreshFilesView();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  function refreshFilesView() {
+    if (state.search.active) { runSearch(state.search.query); return; }
+    const fs = state.files;
+    if (fs.folder) openFolder(fs.folder, fs.prefix || '', fs.crumbs, true);
   }
 
   async function showFolderDetails(target) {
@@ -2181,10 +2295,25 @@
       } else {
         pop.append(item('signin', 'Sign in to MEGA', () => requestPage('account')));
       }
-      pill.appendChild(pop);
+      // Rendered on the page (not inside the pill) so the sidebar can neither size nor clip it.
+      document.body.appendChild(pop);
+      const r = pill.getBoundingClientRect();
+      const collapsed = !!($('.shell') && $('.shell').classList.contains('side-collapsed'));
+      if (collapsed) {
+        // Icon rail: open to the right of it, bottom-aligned with the pill.
+        pop.style.left = Math.round(r.right + 10) + 'px';
+        pop.style.bottom = Math.max(8, Math.round(window.innerHeight - r.bottom)) + 'px';
+      } else {
+        // Expanded: sit directly above the pill, as wide as it is.
+        pop.style.left = Math.round(r.left) + 'px';
+        pop.style.minWidth = Math.round(r.width) + 'px';
+        pop.style.bottom = Math.round(window.innerHeight - r.top + 8) + 'px';
+      }
     });
 
     document.addEventListener('click', close);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+    window.addEventListener('resize', close);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
   }
 
@@ -2308,6 +2437,9 @@
     }
     on('#btnSaveSettings', 'click', saveSettings);
 
+    on('#viewList', 'click', () => setFilesView('list', true));
+    on('#viewGrid', 'click', () => setFilesView('grid', true));
+    setFilesView(state.files.view, false);
     on('#btnLogin', 'click', login);
     on('#btnLoginSession', 'click', loginSession);
 
@@ -2402,6 +2534,7 @@
 
   async function init() {
     setupNavGlider();
+    setupSidebarToggle();
     wire();
     setupTabs();
     setupDashTabs();

@@ -317,13 +317,30 @@ impl MegaClient {
         }
     }
 
+    /// Resolves a path such as `/Backups/Docs` starting from the Cloud Drive root.
+    ///
+    /// mega-rs's own `Nodes::get_node_by_path` treats the *first* segment as the name of a root node
+    /// (the Cloud Drive root is literally named "Root"), so a plain `/Backups/Docs` never matches and
+    /// even `/` resolves to nothing. That made every lookup fail with "parent folder is missing"
+    /// before a folder could be created.
+    fn node_at<'a>(nodes: &'a mega::Nodes, path: &str) -> Option<&'a mega::Node> {
+        let mut node = nodes.cloud_drive()?;
+        for segment in path.split('/').filter(|s| !s.is_empty()) {
+            node = node.children().iter().find_map(|handle| {
+                let child = nodes.get_node_by_handle(handle)?;
+                (child.name() == segment).then_some(child)
+            })?;
+        }
+        Some(node)
+    }
+
     async fn find_handle(client: &mega::Client, path: &str) -> anyhow::Result<Option<String>> {
         let nodes = client
             .fetch_own_nodes()
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
         let path = Self::normalize_path(path);
-        Ok(nodes.get_node_by_path(&path).map(|n| n.handle().to_string()))
+        Ok(Self::node_at(&nodes, &path).map(|n| n.handle().to_string()))
     }
 
     async fn ensure_dir(client: &mega::Client, path: &str) -> anyhow::Result<String> {
@@ -349,7 +366,7 @@ impl MegaClient {
                 .fetch_own_nodes()
                 .await
                 .map_err(|e| anyhow!(e.to_string()))?;
-            if let Some(node) = nodes.get_node_by_path(&next) {
+            if let Some(node) = Self::node_at(&nodes, &next) {
                 if !node.kind().is_folder() {
                     return Err(anyhow!("MEGA path is not a folder: {}", next));
                 }
@@ -357,8 +374,7 @@ impl MegaClient {
                 continue;
             }
             let parent_path = if current.is_empty() { "/" } else { &current };
-            let parent = nodes
-                .get_node_by_path(parent_path)
+            let parent = Self::node_at(&nodes, parent_path)
                 .context("MEGA parent folder is missing")?;
             client
                 .create_folder(parent, segment)

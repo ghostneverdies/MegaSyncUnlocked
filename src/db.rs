@@ -92,7 +92,19 @@ impl Db {
             conn: Mutex::new(conn),
         };
         db.init_schema()?;
+        db.strip_verbatim_paths();
         Ok(db)
+    }
+
+    /// Older versions stored Windows "verbatim" paths (`\\?\C:\...`) from `canonicalize`. Store plain paths
+    /// instead; UNC shares (`\\?\UNC\...`) are left alone.
+    fn strip_verbatim_paths(&self) {
+        let c = self.lock();
+        let _ = c.execute(
+            "UPDATE OR IGNORE watched_folders SET local_path = substr(local_path, 5) \
+             WHERE substr(local_path, 1, 4) = ?1 AND substr(local_path, 1, 8) <> ?2",
+            params!["\\\\?\\", "\\\\?\\UNC\\"],
+        );
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -704,7 +716,8 @@ impl Db {
             if file.state == "DeletedLocal" || file.state == "Ignored" {
                 continue;
             }
-            let rel = normalize_rel(&file.rel_path).to_lowercase();
+            let orig = normalize_rel(&file.rel_path);
+            let rel = orig.to_lowercase();
             if !prefix.is_empty() && !rel.starts_with(&format!("{}/", prefix)) {
                 continue;
             }
@@ -713,16 +726,34 @@ impl Db {
             } else {
                 &rel[prefix.len() + 1..]
             };
+            // Matching is case-insensitive, but names are shown the way they are on disk.
+            let split_at = orig.len().wrapping_sub(rest.len());
+            let rest_orig = if orig.len() == rel.len() {
+                orig.get(split_at..).unwrap_or(rest)
+            } else {
+                rest
+            };
+            let prefix_orig = if orig.len() == rel.len() {
+                orig.get(..split_at).unwrap_or("").trim_end_matches('/').to_string()
+            } else {
+                prefix.clone()
+            };
             if let Some((dir, _)) = rest.split_once('/') {
+                let dir_orig = rest_orig.split_once('/').map(|(d, _)| d).unwrap_or(dir);
                 let full = if prefix.is_empty() {
                     dir.to_string()
                 } else {
                     format!("{}/{}", prefix, dir)
                 };
+                let full_orig = if prefix_orig.is_empty() {
+                    dir_orig.to_string()
+                } else {
+                    format!("{}/{}", prefix_orig, dir_orig)
+                };
                 let entry = folders.entry(full.clone()).or_insert_with(|| {
                     serde_json::json!({
-                        "name": dir,
-                        "prefix": full,
+                        "name": dir_orig,
+                        "prefix": full_orig,
                         "fileCount": 0,
                         "size": 0,
                         "lastSnapshotUtc": null
@@ -738,9 +769,9 @@ impl Db {
             } else {
                 out_files.push(serde_json::json!({
                     "fileId": file.id,
-                    "name": rest,
-                    "relPath": normalize_rel(&file.rel_path),
-                    "prefix": prefix,
+                    "name": rest_orig,
+                    "relPath": orig,
+                    "prefix": prefix_orig,
                     "size": file.size,
                     "state": file.state,
                     "versionCount": file.version_count,

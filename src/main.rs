@@ -5,6 +5,7 @@ mod commands;
 mod db;
 mod logger;
 mod mega;
+mod recycle;
 mod security;
 mod settings;
 mod state;
@@ -103,6 +104,7 @@ fn main() {
             commands::app_scan_now,
             commands::app_scan_folder,
             commands::app_list_entries,
+            commands::app_delete_entry,
             commands::app_list_files,
             commands::app_folder_details,
             commands::app_search_entries,

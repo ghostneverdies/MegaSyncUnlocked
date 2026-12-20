@@ -883,11 +883,55 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Deletes a file or sub-folder of a backed-up folder from this PC (into the Recycle Bin) and
+    /// files it in the app's Recycle bin. Nothing is removed from MEGA here: versions stay until the
+    /// item is purged from the bin, exactly as when a file is deleted outside the app.
+    pub async fn delete_entry(&self, folder_id: i64, kind: &str, rel: &str) -> anyhow::Result<Value> {
+        let folder = self.db.get_folder(folder_id)?.context("Backup folder not found")?;
+        let rel = normalize_rel(rel);
+        if rel.is_empty() {
+            return Err(anyhow!(
+                "To stop backing up a whole folder use \"Remove from backup\"; it cannot be deleted from here"
+            ));
+        }
+        let root = PathBuf::from(crate::util::strip_verbatim(&folder.local_path));
+        if !root.is_dir() {
+            return Err(anyhow!("This folder is not available on this PC, so its files cannot be deleted from here"));
+        }
+        let local = crate::util::safe_join(&root, &rel).context("Invalid path")?;
+        match kind {
+            "file" | "folder" => {}
+            _ => return Err(anyhow!("Unknown item type")),
+        }
+        if local.exists() {
+            crate::recycle::move_to_recycle_bin(&local)?;
+        }
+        let count = if kind == "file" {
+            match self.db.get_file_by_rel(folder_id, &rel)? {
+                Some(file) if file.state != "DeletedLocal" => {
+                    self.db.mark_deleted(file.id)?;
+                    1
+                }
+                _ => 0,
+            }
+        } else {
+            self.db.mark_deleted_by_prefix(folder_id, &rel)?
+        };
+        self.db.add_activity(
+            "info",
+            "Deleted from this PC; older versions are kept on MEGA in the Recycle bin",
+            Some(&rel),
+        )?;
+        self.emit_status().await;
+        Ok(json!({ "deleted": count }))
+    }
+
     pub async fn add_folder(&self, path: &str) -> anyhow::Result<Value> {
-        let full = std::fs::canonicalize(path)
-            .unwrap_or_else(|_| PathBuf::from(path))
-            .to_string_lossy()
-            .into_owned();
+        let full = crate::util::strip_verbatim(
+            &std::fs::canonicalize(path)
+                .unwrap_or_else(|_| PathBuf::from(path))
+                .to_string_lossy(),
+        );
         if !Path::new(&full).is_dir() {
             return Err(anyhow!("Folder does not exist"));
         }

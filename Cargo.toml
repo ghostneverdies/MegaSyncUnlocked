@@ -28,7 +28,7 @@ walkdir = "2"
 notify = "6"
 zip = "2"
 base64 = "0.22"
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_Memory", "Win32_System_Threading"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_UI_Shell", "Win32_System_Memory", "Win32_System_Threading"] }
 rfd = "0.15"
 fs2 = "0.4"
 

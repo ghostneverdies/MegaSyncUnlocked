@@ -213,3 +213,15 @@ pub fn clamp<T: Ord>(value: T, min: T, max: T) -> T {
         value
     }
 }
+
+/// `std::fs::canonicalize` returns Windows "verbatim" paths (`\\?\C:\...`). They look odd in the UI and
+/// the Windows shell APIs reject them, so strip the prefix (keeping UNC shares valid).
+pub fn strip_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
