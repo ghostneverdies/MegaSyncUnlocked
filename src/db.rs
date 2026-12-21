@@ -118,6 +118,7 @@ impl Db {
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA foreign_keys=ON;
+            PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS settings_kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS watched_folders(
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -265,16 +266,24 @@ impl Db {
 
     pub fn add_folder(&self, local_path: &str, remote_root: &str) -> anyhow::Result<i64> {
         let c = self.lock();
+        let local_path = crate::util::normalize_local_root(local_path);
+        // Look up case-insensitively first: the UNIQUE constraint on local_path is case-sensitive,
+        // so "C:\Docs" and "c:\docs" would otherwise become two rows for the same folder.
+        if let Some(id) = c
+            .query_row(
+                "SELECT id FROM watched_folders WHERE lower(local_path)=lower(?1)",
+                [&local_path],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(id);
+        }
         c.execute(
-            "INSERT OR IGNORE INTO watched_folders(local_path,remote_root,enabled,mode) VALUES(?1,?2,1,'backup')",
+            "INSERT INTO watched_folders(local_path,remote_root,enabled,mode) VALUES(?1,?2,1,'backup')",
             params![local_path, remote_root],
         )?;
-        c.query_row(
-            "SELECT id FROM watched_folders WHERE lower(local_path)=lower(?1)",
-            [local_path],
-            |r| r.get(0),
-        )
-        .map_err(Into::into)
+        Ok(c.last_insert_rowid())
     }
 
     pub fn remove_folder(&self, id: i64) -> anyhow::Result<()> {
@@ -292,8 +301,22 @@ impl Db {
         Ok(())
     }
 
+    /// Points one backup folder at a different MEGA destination folder.
+    pub fn set_folder_remote_root(&self, id: i64, remote_root: &str) -> anyhow::Result<()> {
+        let c = self.lock();
+        let changed = c.execute(
+            "UPDATE watched_folders SET remote_root=?2 WHERE id=?1",
+            params![id, remote_root],
+        )?;
+        if changed == 0 {
+            anyhow::bail!("Folder not found");
+        }
+        Ok(())
+    }
+
     pub fn relink_folder(&self, id: i64, new_path: &str) -> anyhow::Result<()> {
         let c = self.lock();
+        let new_path = &crate::util::normalize_local_root(new_path);
         if let Some(other) = c
             .query_row(
                 "SELECT id FROM watched_folders WHERE lower(local_path)=lower(?1) AND id<>?2",
@@ -355,6 +378,33 @@ impl Db {
         Ok(rows)
     }
 
+    /// Every activity row, oldest first. Used at launch to copy the notifications and upload
+    /// history into the history log before the in-app list is cleared.
+    pub fn all_activity(&self) -> anyhow::Result<Vec<ActivityRow>> {
+        let c = self.lock();
+        let mut stmt =
+            c.prepare("SELECT time_utc, level, message, path FROM activity ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ActivityRow {
+                    time_utc: r.get(0)?,
+                    level: r.get(1)?,
+                    message: r.get(2)?,
+                    path: opt_string(r, 3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Removes all activity rows (notifications and upload history) and returns how many were
+    /// removed.
+    pub fn clear_activity(&self) -> anyhow::Result<usize> {
+        let c = self.lock();
+        let removed = c.execute("DELETE FROM activity", [])?;
+        Ok(removed)
+    }
+
     fn file_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
         Ok(FileRow {
             id: r.get(0)?,
@@ -406,6 +456,44 @@ impl Db {
     pub fn upsert_file(&self, file: &FileRow) -> anyhow::Result<i64> {
         let c = self.lock();
         upsert_file_inner(&c, file)
+    }
+
+    /// Changes only the stored path of a file row (case-only renames and detected renames), so
+    /// the row keeps its id, version history and remote link instead of being re-created.
+    pub fn rename_file_path(&self, id: i64, new_rel: &str) -> anyhow::Result<()> {
+        let c = self.lock();
+        let changed = c.execute(
+            "UPDATE files SET rel_path=?2, updated_utc=?3 WHERE id=?1",
+            params![id, normalize_rel(new_rel), now_iso()],
+        )?;
+        if changed == 0 {
+            anyhow::bail!("File row {} not found", id);
+        }
+        Ok(())
+    }
+
+    /// Finds a recently deleted/moved-away file in the same folder with identical content
+    /// (hash and size). Used to recognise a rename or move inside the folder.
+    pub fn find_recent_deleted_by_hash(
+        &self,
+        folder_id: i64,
+        hash: &str,
+        size: i64,
+        since_utc: &str,
+    ) -> anyhow::Result<Option<FileRow>> {
+        let c = self.lock();
+        c.query_row(
+            &format!(
+                "SELECT {} FROM files WHERE folder_id=?1 AND state='DeletedLocal' \
+                 AND lower(last_hash)=lower(?2) AND size=?3 AND deleted_local_utc>=?4 \
+                 ORDER BY deleted_local_utc DESC LIMIT 1",
+                Self::FILE_COLUMNS
+            ),
+            params![folder_id, hash, size, since_utc],
+            Self::file_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn upsert_files_batch(&self, files: &[FileRow]) -> anyhow::Result<()> {
@@ -918,11 +1006,38 @@ impl Db {
         )?;
         c.execute(
             "INSERT OR REPLACE INTO transfer_meta(key,value) VALUES('source_machine',?1)",
-            [machine],
+            [&machine],
         )?;
         c.execute(
             "INSERT OR REPLACE INTO transfer_meta(key,value) VALUES('app_version',?1)",
             [env!("CARGO_PKG_VERSION")],
+        )?;
+        // Bind the export to the MEGA account it came from, so importing it into a vault that is
+        // later signed in with a different account can be detected and uploads blocked until the
+        // right account signs in. (`backup_account_email` is kept up to date at every sign-in.)
+        let account: Option<String> = c
+            .query_row(
+                "SELECT value FROM settings_kv WHERE key='backup_account_email'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match account.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()) {
+            Some(email) => {
+                c.execute(
+                    "INSERT INTO settings_kv(key,value) VALUES('import_email',?1) \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [email],
+                )?;
+            }
+            None => {
+                c.execute("DELETE FROM settings_kv WHERE key='import_email'", [])?;
+            }
+        }
+        c.execute(
+            "INSERT INTO settings_kv(key,value) VALUES('import_machine',?1) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [&machine],
         )?;
         c.execute("PRAGMA journal_mode=DELETE", [])?;
         Ok(())
@@ -1161,6 +1276,37 @@ fn folder_stats(c: &Connection, folder_id: i64) -> anyhow::Result<(i64, i64, i64
 }
 
 fn upsert_file_inner(c: &Connection, file: &FileRow) -> anyhow::Result<i64> {
+    let rel = normalize_rel(&file.rel_path);
+    // A row that already has an id is updated in place. Updating by id (rather than by path)
+    // lets a case-only rename (`Notes.txt` -> `notes.txt`) change `rel_path` without creating a
+    // second row, because the UNIQUE constraint is case-sensitive while Windows paths are not.
+    if file.id > 0 {
+        let changed = c.execute(
+            "UPDATE files SET folder_id=?2, rel_path=?3, state=?4, size=?5, last_write_utc=?6, \
+             last_hash=?7, last_snapshot_hash=?8, last_snapshot_utc=?9, next_snapshot_allowed_utc=?10, \
+             pending_snapshot=?11, remote_current_node_id=?12, deleted_local_utc=?13, updated_utc=?14 \
+             WHERE id=?1",
+            params![
+                file.id,
+                file.folder_id,
+                rel,
+                file.state,
+                file.size,
+                file.last_write_utc,
+                file.last_hash,
+                file.last_snapshot_hash,
+                file.last_snapshot_utc,
+                file.next_snapshot_allowed_utc,
+                file.pending_snapshot as i64,
+                file.remote_current_node_id,
+                file.deleted_local_utc,
+                file.updated_utc
+            ],
+        )?;
+        if changed > 0 {
+            return Ok(file.id);
+        }
+    }
     c.execute(
         "INSERT INTO files(folder_id,rel_path,state,size,last_write_utc,last_hash,last_snapshot_hash,last_snapshot_utc,next_snapshot_allowed_utc,pending_snapshot,remote_current_node_id,deleted_local_utc,updated_utc) \
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
@@ -1172,7 +1318,7 @@ fn upsert_file_inner(c: &Connection, file: &FileRow) -> anyhow::Result<i64> {
          deleted_local_utc=excluded.deleted_local_utc, updated_utc=excluded.updated_utc",
         params![
             file.folder_id,
-            normalize_rel(&file.rel_path),
+            rel,
             file.state,
             file.size,
             file.last_write_utc,
@@ -1187,8 +1333,8 @@ fn upsert_file_inner(c: &Connection, file: &FileRow) -> anyhow::Result<i64> {
         ],
     )?;
     c.query_row(
-        "SELECT id FROM files WHERE folder_id=?1 AND lower(rel_path)=lower(?2)",
-        params![file.folder_id, normalize_rel(&file.rel_path)],
+        "SELECT id FROM files WHERE folder_id=?1 AND rel_path=?2",
+        params![file.folder_id, rel],
         |r| r.get(0),
     )
     .context("Could not read upserted file")
@@ -1204,4 +1350,34 @@ fn add_version_counts(c: &Connection, mut rows: Vec<FileRow>) -> anyhow::Result<
         row.version_count = *counts.get(&row.id).unwrap_or(&0);
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_can_be_read_oldest_first_and_cleared() {
+        let path = std::env::temp_dir().join(format!(
+            "msu-activity-test-{}-{:?}.db",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::open(&path).unwrap();
+        db.add_activity("info", "first", Some("a.txt")).unwrap();
+        db.add_activity("error", "second", None).unwrap();
+        let all = db.all_activity().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].message, "first");
+        assert_eq!(all[0].path.as_deref(), Some("a.txt"));
+        assert_eq!(all[1].level, "error");
+        assert_eq!(db.clear_activity().unwrap(), 2);
+        assert!(db.all_activity().unwrap().is_empty());
+        assert!(db.recent_activity(10).unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
 }

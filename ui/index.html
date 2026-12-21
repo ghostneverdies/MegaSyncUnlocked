@@ -437,6 +437,56 @@
                   <input id="setConcurrency" class="input" type="number" min="1" max="16" />
                   <span class="field-help">Files uploaded at the same time. Applies immediately. If MEGA starts answering with errors, lower it.</span>
                 </label>
+                <label class="field">
+                  <span class="field-label">Upload speed limit (KB/s)</span>
+                  <input id="setUploadLimit" class="input" type="number" min="0" max="1048576" step="64" />
+                  <span class="field-help">Total upload bandwidth for all files combined. 0 means unlimited. Applies immediately, even to uploads already running.</span>
+                </label>
+                <label class="field">
+                  <span class="field-label">Download speed limit (KB/s)</span>
+                  <input id="setDownloadLimit" class="input" type="number" min="0" max="1048576" step="64" />
+                  <span class="field-help">Used when restoring files and downloading older versions. 0 means unlimited.</span>
+                </label>
+                <label class="field">
+                  <span class="field-label">Skip files larger than (MB)</span>
+                  <input id="setMaxUploadMb" class="input" type="number" min="0" max="1048576" step="1" />
+                  <span class="field-help">Files above this size are not uploaded; they are listed once in Activity. 0 means no limit.</span>
+                </label>
+                <label class="toggle-field field-full">
+                  <input id="setAutoRetry" type="checkbox" class="toggle-input" />
+                  <span class="toggle-ui"></span>
+                  <span class="toggle-text">
+                    <span class="field-label">Retry failed uploads automatically</span>
+                    <span class="field-help">When off, a failed upload stays failed in the Transfers list until you press Retry or the file changes.</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Active hours</h2>
+                  <p class="panel-sub">Only upload and scan during a chosen window of the day. Manual scans, snapshots and Retry always run.</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="toggle-field field-full">
+                  <input id="setScheduleEnabled" type="checkbox" class="toggle-input" />
+                  <span class="toggle-ui"></span>
+                  <span class="toggle-text">
+                    <span class="field-label">Limit backups to active hours</span>
+                    <span class="field-help">Outside the window, changed files wait and are uploaded when it opens again.</span>
+                  </span>
+                </label>
+                <label class="field">
+                  <span class="field-label">Start hour (0–23)</span>
+                  <input id="setScheduleStart" class="input" type="number" min="0" max="23" step="1" />
+                </label>
+                <label class="field">
+                  <span class="field-label">End hour (0–23)</span>
+                  <input id="setScheduleEnd" class="input" type="number" min="0" max="23" step="1" />
+                  <span class="field-help">Uses local time. If the end is earlier than the start (for example 22 → 6), the window runs overnight. Equal hours mean all day.</span>
+                </label>
               </div>
             </div>
           </div>
@@ -480,6 +530,13 @@
                     <button type="button" class="reveal-btn" id="btnRevealPw" tabindex="-1"
                       aria-label="Show password" title="Show password"><span class="glyph">&#xE7B3;</span></button>
                   </span>
+                </label>
+                <label class="field" id="loginCodeField" hidden>
+                  <span class="field-label">Verification code</span>
+                  <input id="loginCode" class="input" type="text" inputmode="numeric" autocomplete="one-time-code"
+                    maxlength="24" placeholder="6-digit code or recovery code" />
+                  <span class="field-help">Two-factor authentication is enabled on this account. Codes change every 30
+                    seconds.</span>
                 </label>
                 <button class="btn primary" id="btnLogin"><span class="glyph">&#xE785;</span><span>Sign
                     in</span></button>
@@ -637,6 +694,24 @@
       <div class="modal-foot confirm-actions">
         <button class="btn subtle" id="confirmCancel">Cancel</button>
         <button class="btn primary" id="confirmOk">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-scrim" id="promptModal" hidden>
+    <div class="modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="promptTitle">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <div class="modal-title" id="promptTitle">Enter a value</div>
+          <div class="modal-sub" id="promptText"></div>
+        </div>
+      </div>
+      <div style="padding: 0 20px 4px">
+        <input id="promptInput" class="input" type="text" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="modal-foot confirm-actions">
+        <button class="btn subtle" id="promptCancel">Cancel</button>
+        <button class="btn primary" id="promptOk">OK</button>
       </div>
     </div>
   </div>

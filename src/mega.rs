@@ -1,14 +1,86 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
+use futures::io::AsyncWriteExt as _;
 use mega::LastModified;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
-use tokio_util::compat::TokioAsyncReadCompatExt;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::{logger, security, settings};
+
+/// Marker error for "the MEGA session is no longer valid", so callers can tell an expired session
+/// apart from a transient failure (network hiccup, quota, missing node, ...) without matching on
+/// error text.
+#[derive(Debug)]
+pub struct SessionExpired;
+
+impl std::fmt::Display for SessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MEGA session expired. Sign in again.")
+    }
+}
+
+impl std::error::Error for SessionExpired {}
+
+/// Marker error for "MEGA wants the 6-digit two-factor code" (account has 2FA enabled and no
+/// code was supplied, or the supplied code was not accepted).
+#[derive(Debug)]
+pub struct MfaRequired;
+
+impl std::fmt::Display for MfaRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Two-factor verification code required.")
+    }
+}
+
+impl std::error::Error for MfaRequired {}
+
+/// True when `e` (or anything in its cause chain) is MEGA's EMFAREQUIRED answer.
+pub fn is_mfa_required(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| cause.is::<MfaRequired>())
+}
+
+/// True when `e` (or anything in its cause chain) means the MEGA session is no longer valid.
+pub fn is_session_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| cause.is::<SessionExpired>())
+}
+
+/// MEGA API codes that mean "this session id is no longer accepted".
+fn is_session_code(code: mega::ErrorCode) -> bool {
+    matches!(code, mega::ErrorCode::ESID)
+}
+
+fn is_session_mega_error(e: &mega::Error, allow_enoent: bool) -> bool {
+    match e {
+        mega::Error::MissingUserSession | mega::Error::InvalidSessionKind => true,
+        mega::Error::MegaError { code, .. } => {
+            is_session_code(*code) || (allow_enoent && *code == mega::ErrorCode::ENOENT)
+        }
+        _ => false,
+    }
+}
+
+/// Converts a mega-rs error into an `anyhow::Error`, tagging session failures so the sync engine
+/// can react to them specifically.
+fn map_mega_error(e: mega::Error) -> anyhow::Error {
+    if is_session_mega_error(&e, false) {
+        anyhow::Error::new(SessionExpired)
+    } else {
+        anyhow!(e)
+    }
+}
+
+#[derive(Clone, Default)]
+struct AccountSnapshot {
+    email: Option<String>,
+    storage_total: u64,
+    storage_used: u64,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,13 +102,71 @@ pub struct MegaStatus {
     pub storage_sent: u64,
 }
 
+/// Shared rate limiter for transfers: callers reserve bytes and are told how long to wait before
+/// sending them. A limit of 0 KB/s means unlimited. One limiter is shared by all uploads (and one
+/// by all downloads), so the limit applies to the total bandwidth, not per file.
+pub struct RateLimiter {
+    bytes_per_sec: AtomicU64,
+    next_slot: std::sync::Mutex<Instant>,
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        Self {
+            bytes_per_sec: AtomicU64::new(0),
+            next_slot: std::sync::Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Sets the limit in KB/s (1 KB = 1024 bytes); 0 removes the limit.
+    pub fn set_kbps(&self, kbps: u32) {
+        self.bytes_per_sec.store(kbps as u64 * 1024, AtomicOrdering::SeqCst);
+    }
+
+    pub fn limit_kbps(&self) -> u32 {
+        (self.bytes_per_sec.load(AtomicOrdering::SeqCst) / 1024) as u32
+    }
+
+    /// Reserves `bytes` and returns how long the caller should pause before transferring them.
+    pub fn reserve(&self, bytes: u64) -> Duration {
+        self.reserve_at(bytes, Instant::now())
+    }
+
+    fn reserve_at(&self, bytes: u64, now: Instant) -> Duration {
+        let bps = self.bytes_per_sec.load(AtomicOrdering::SeqCst);
+        if bps == 0 || bytes == 0 {
+            return Duration::ZERO;
+        }
+        let cost = Duration::from_secs_f64(bytes as f64 / bps as f64);
+        let mut next = self.next_slot.lock().unwrap_or_else(|e| e.into_inner());
+        // When the connection was idle, start the schedule at "now" instead of building up credit;
+        // the first chunk still waits its own transfer time so the average rate stays at the limit.
+        let start = if *next > now { *next } else { now };
+        let slot_end = start + cost;
+        *next = slot_end;
+        slot_end.saturating_duration_since(now)
+    }
+}
+
 pub struct MegaClient {
     inner: Mutex<Option<mega::Client>>,
     credentials: Mutex<SavedCredentials>,
     expired: Mutex<bool>,
     sent: Arc<std::sync::Mutex<u64>>,
-    progress: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
+    /// Global upload and download rate limiters (0 = unlimited).
+    upload_limiter: Arc<RateLimiter>,
+    download_limiter: Arc<RateLimiter>,
+    /// Serialises automatic re-authentication so parallel upload failures trigger a single login.
+    reauth: Mutex<()>,
+    /// Cached account info (email + quota). Refreshed at most every `ACCOUNT_TTL`; also lets
+    /// `status()` answer while an upload holds the client lock.
+    account: Mutex<Option<(Instant, AccountSnapshot)>>,
 }
+
+const ACCOUNT_TTL: Duration = Duration::from_secs(30);
+
+/// Counter for unique temporary names when several downloads finish at once.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl MegaClient {
     pub fn new() -> Self {
@@ -45,8 +175,22 @@ impl MegaClient {
             credentials: Mutex::new(SavedCredentials::default()),
             expired: Mutex::new(false),
             sent: Arc::new(std::sync::Mutex::new(0)),
-            progress: Mutex::new(None),
+            upload_limiter: Arc::new(RateLimiter::new()),
+            download_limiter: Arc::new(RateLimiter::new()),
+            reauth: Mutex::new(()),
+            account: Mutex::new(None),
         }
+    }
+
+    /// Applies the upload speed limit (KB/s, 0 = unlimited) to every upload, including ones that
+    /// are already running.
+    pub fn set_upload_limit_kbps(&self, kbps: u32) {
+        self.upload_limiter.set_kbps(kbps);
+    }
+
+    /// Applies the download speed limit (KB/s, 0 = unlimited) to restores and version downloads.
+    pub fn set_download_limit_kbps(&self, kbps: u32) {
+        self.download_limiter.set_kbps(kbps);
     }
 
     fn credentials_path() -> PathBuf {
@@ -109,9 +253,25 @@ impl MegaClient {
             .map_err(|e| anyhow!(e.to_string()))
     }
 
-    pub async fn login(&self, email: &str, password: &str) -> anyhow::Result<()> {
+    /// Signs in with email and password. `mfa` is the current 6-digit two-factor code (or a
+    /// recovery code) for accounts that have 2FA enabled; when it is missing or rejected the
+    /// error is a `MfaRequired` marker so the UI can ask for the code.
+    pub async fn login(&self, email: &str, password: &str, mfa: Option<&str>) -> anyhow::Result<()> {
         let mut client = Self::new_client()?;
-        if let Err(e) = client.login(email, password, None).await {
+        let mfa = mfa.map(str::trim).filter(|c| !c.is_empty());
+        if let Err(e) = client.login(email, password, mfa).await {
+            if matches!(e, mega::Error::MegaError { code: mega::ErrorCode::EMFAREQUIRED, .. }) {
+                logger::log(
+                    "info",
+                    if mfa.is_some() {
+                        "MEGA rejected the two-factor code"
+                    } else {
+                        "MEGA asked for a two-factor code"
+                    },
+                    Some(email),
+                );
+                return Err(anyhow::Error::new(MfaRequired));
+            }
             let friendly = Self::friendly_login_error(&e);
             logger::log("error", &format!("MEGA login failed: {} ({})", friendly, e), Some(email));
             if matches!(e, mega::Error::MaxRetriesReached) {
@@ -140,6 +300,7 @@ impl MegaClient {
             }
         }
         *self.expired.lock().await = false;
+        *self.account.lock().await = None;
         *self.inner.lock().await = Some(client);
         logger::log("info", "Signed in to MEGA", Some(email));
         Ok(())
@@ -172,7 +333,7 @@ impl MegaClient {
             mega::Error::MegaError { code, .. } => match code {
                 ErrorCode::ENOENT => "Incorrect email or password.".to_string(),
                 ErrorCode::EARGS => "MEGA rejected the request. Check that the email address is valid.".to_string(),
-                ErrorCode::EMFAREQUIRED => "This account has two-factor authentication enabled, which this app does not support yet.".to_string(),
+                ErrorCode::EMFAREQUIRED => "Two-factor verification code required.".to_string(),
                 ErrorCode::EBLOCKED => "This MEGA account is blocked.".to_string(),
                 ErrorCode::ERATELIMIT | ErrorCode::ETOOMANY | ErrorCode::EAGAIN => {
                     "MEGA is rate limiting sign-ins. Wait a few minutes and try again.".to_string()
@@ -195,6 +356,9 @@ impl MegaClient {
         }
         {
             let mut credentials = self.credentials.lock().await;
+            // A session sign-in does not prove the password of the previously signed-in account,
+            // so never keep an old password around for automatic re-authentication.
+            credentials.password = None;
             credentials.email = email.map(str::to_string).or_else(|| credentials.email.clone());
             credentials.session = Some(session.to_string());
             if let Err(e) = Self::save_credentials(&credentials) {
@@ -202,6 +366,7 @@ impl MegaClient {
             }
         }
         *self.expired.lock().await = false;
+        *self.account.lock().await = None;
         *self.inner.lock().await = Some(client);
         logger::log("info", "Signed in to MEGA with a session", None);
         Ok(())
@@ -223,13 +388,26 @@ impl MegaClient {
     }
 
     pub async fn reauthenticate(&self) -> anyhow::Result<bool> {
+        let _guard = self.reauth.lock().await;
+        // Another task may have re-authenticated while this one waited for the lock.
+        if self.is_signed_in().await {
+            *self.expired.lock().await = false;
+            return Ok(true);
+        }
         let credentials = self.credentials.lock().await.clone();
         let Some(password) = credentials.password.clone() else {
             return Ok(false);
         };
         let email = credentials.email.clone().context("Missing saved email")?;
-        self.login(&email, &password).await?;
-        Ok(true)
+        match self.login(&email, &password, None).await {
+            Ok(()) => Ok(true),
+            // Accounts with 2FA cannot re-authenticate silently: the user must type the code.
+            Err(e) if is_mfa_required(&e) => {
+                logger::log("info", "Session expired; two-factor sign-in required", Some(&email));
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn logout(&self) {
@@ -242,7 +420,8 @@ impl MegaClient {
         }
         *self.credentials.lock().await = SavedCredentials::default();
         *self.expired.lock().await = false;
-        *self.sent.lock().unwrap() = 0;
+        *self.account.lock().await = None;
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         let _ = std::fs::remove_file(Self::credentials_path());
         logger::log("info", "Signed out of MEGA", None);
     }
@@ -254,53 +433,76 @@ impl MegaClient {
     pub async fn status(&self) -> MegaStatus {
         let credentials = self.credentials.lock().await.clone();
         let signed_in = self.is_signed_in().await;
+        let mut snapshot = self.account.lock().await.clone().map(|(at, snap)| (at, snap));
         let mut out = MegaStatus {
             signed_in,
             session_expired: *self.expired.lock().await,
-            email: None,
+            email: snapshot.as_ref().and_then(|(_, s)| s.email.clone()),
             saved_email: credentials.email.clone(),
-            storage_total: 0,
-            storage_used: 0,
-            storage_sent: *self.sent.lock().unwrap(),
+            storage_total: snapshot.as_ref().map(|(_, s)| s.storage_total).unwrap_or(0),
+            storage_used: snapshot.as_ref().map(|(_, s)| s.storage_used).unwrap_or(0),
+            storage_sent: *self.sent.lock().unwrap_or_else(|e| e.into_inner()),
         };
         if !signed_in {
             return out;
         }
-        let guard = self.inner.lock().await;
+        let fresh = snapshot
+            .as_ref()
+            .map(|(at, _)| at.elapsed() < ACCOUNT_TTL)
+            .unwrap_or(false);
+        if fresh {
+            return out;
+        }
+        // Never wait for an upload to release the client just to refresh the account card: serve
+        // the cached values and try again on the next status call.
+        let Ok(guard) = self.inner.try_lock() else {
+            return out;
+        };
         let Some(client) = guard.as_ref() else {
             return out;
         };
+        let mut snap = snapshot.take().map(|(_, s)| s).unwrap_or_default();
+        let mut changed = false;
         match client.get_current_user_info().await {
-            Ok(info) => out.email = Some(info.email),
+            Ok(info) => {
+                snap.email = Some(info.email);
+                changed = true;
+            }
             Err(e) => {
                 logger::log("warn", &format!("MEGA account lookup failed: {}", e), None);
-                *self.expired.lock().await = true;
-                out.session_expired = true;
+                if is_session_mega_error(&e, true) {
+                    *self.expired.lock().await = true;
+                    out.session_expired = true;
+                }
             }
         }
-        match client.get_storage_quotas().await {
-            Ok(quotas) => {
-                out.storage_total = quotas.memory_total;
-                out.storage_used = quotas.memory_used;
+        if snap.storage_total == 0 || changed {
+            match client.get_storage_quotas().await {
+                Ok(quotas) => {
+                    snap.storage_total = quotas.memory_total;
+                    snap.storage_used = quotas.memory_used;
+                    changed = true;
+                }
+                Err(e) => logger::log("warn", &format!("MEGA quota lookup failed: {}", e), None),
             }
-            Err(e) => logger::log("warn", &format!("MEGA quota lookup failed: {}", e), None),
         }
+        if changed {
+            *self.account.lock().await = Some((Instant::now(), snap.clone()));
+        }
+        out.email = snap.email.clone();
+        out.storage_total = snap.storage_total;
+        out.storage_used = snap.storage_used;
         out
     }
 
     pub async fn mark_expired(&self) {
         *self.expired.lock().await = true;
         *self.inner.lock().await = None;
+        *self.account.lock().await = None;
     }
 
     pub async fn clear_expired(&self) {
         *self.expired.lock().await = false;
-    }
-
-    /// Installs (or clears) a per-upload progress hook. It is called with the number of bytes
-    /// read since the previous call, not a running total.
-    pub async fn set_progress_callback(&self, callback: Option<Arc<dyn Fn(u64) + Send + Sync>>) {
-        *self.progress.lock().await = callback;
     }
 
     fn normalize_path(path: &str) -> String {
@@ -335,56 +537,72 @@ impl MegaClient {
     }
 
     async fn find_handle(client: &mega::Client, path: &str) -> anyhow::Result<Option<String>> {
-        let nodes = client
-            .fetch_own_nodes()
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
         let path = Self::normalize_path(path);
         Ok(Self::node_at(&nodes, &path).map(|n| n.handle().to_string()))
     }
 
-    async fn ensure_dir(client: &mega::Client, path: &str) -> anyhow::Result<String> {
-        let path = Self::normalize_path(path);
-        if path == "/" {
-            let nodes = client
-                .fetch_own_nodes()
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
-            return nodes
-                .cloud_drive()
-                .map(|n| n.handle().to_string())
-                .context("MEGA cloud drive root is missing");
-        }
-        let mut current = String::new();
-        for segment in path.trim_start_matches('/').split('/') {
-            let next = if current.is_empty() {
-                format!("/{}", segment)
-            } else {
-                format!("{}/{}", current, segment)
-            };
-            let nodes = client
-                .fetch_own_nodes()
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
-            if let Some(node) = Self::node_at(&nodes, &next) {
-                if !node.kind().is_folder() {
-                    return Err(anyhow!("MEGA path is not a folder: {}", next));
-                }
-                current = next;
-                continue;
+    /// Resolves `path`, creating any missing folders. The whole tree is fetched once; only when a
+    /// folder has to be created does the tree get re-read (the next call then sees it) — instead
+    /// of fetching the full node list once per path segment.
+    fn ensure_dir<'a>(
+        client: &'a mega::Client,
+        path: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            let path = Self::normalize_path(path);
+            let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
+            if path == "/" {
+                return nodes
+                    .cloud_drive()
+                    .map(|n| n.handle().to_string())
+                    .context("MEGA cloud drive root is missing");
             }
-            let parent_path = if current.is_empty() { "/" } else { &current };
-            let parent = Self::node_at(&nodes, parent_path)
-                .context("MEGA parent folder is missing")?;
-            client
-                .create_folder(parent, segment)
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
-            current = next;
-        }
-        Self::find_handle(client, &path)
-            .await?
-            .context("Could not resolve MEGA folder")
+            let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+            let mut current = String::new();
+            let mut handle = String::new();
+            let mut missing_from = None;
+            for (i, segment) in segments.iter().enumerate() {
+                let next = if current.is_empty() {
+                    format!("/{}", segment)
+                } else {
+                    format!("{}/{}", current, segment)
+                };
+                match Self::node_at(&nodes, &next) {
+                    Some(node) => {
+                        if !node.kind().is_folder() {
+                            return Err(anyhow!("MEGA path is not a folder: {}", next));
+                        }
+                        handle = node.handle().to_string();
+                        current = next;
+                    }
+                    None => {
+                        missing_from = Some(i);
+                        break;
+                    }
+                }
+            }
+            if let Some(i) = missing_from {
+                let parent_path = if current.is_empty() { "/".to_string() } else { current.clone() };
+                let parent = Self::node_at(&nodes, &parent_path)
+                    .with_context(|| format!("MEGA parent folder is missing: {}", parent_path))?;
+                client
+                    .create_folder(parent, segments[i])
+                    .await
+                    .map_err(map_mega_error)?;
+                let mut target = if current.is_empty() {
+                    format!("/{}", segments[i])
+                } else {
+                    format!("{}/{}", current, segments[i])
+                };
+                for segment in &segments[i + 1..] {
+                    target.push('/');
+                    target.push_str(segment);
+                }
+                return Self::ensure_dir(client, &target).await;
+            }
+            Ok(handle)
+        })
     }
 
     pub async fn ensure_root(&self, path: &str) -> anyhow::Result<()> {
@@ -396,47 +614,50 @@ impl MegaClient {
         Ok(())
     }
 
+    /// Uploads `local_path` as `name` inside `remote_dir`. `on_progress` (optional) is called with
+    /// the number of bytes read since the previous call, so several uploads can report their own
+    /// progress independently.
     pub async fn upload_file(
         &self,
         remote_dir: &str,
         name: &str,
         local_path: &Path,
         modified: DateTime<Utc>,
+        on_progress: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
     ) -> anyhow::Result<u64> {
         let guard = self.inner.lock().await;
         let client = guard
             .as_ref()
             .context("Sign in to MEGA before backing up files")?;
         let parent_handle = Self::ensure_dir(client, remote_dir).await?;
-        let file = tokio::fs::File::open(local_path).await?;
+        // Long paths and files another program briefly holds open are handled by the helper.
+        let file = crate::util::open_for_read_async(local_path).await?;
         let size = file.metadata().await?.len();
-        let nodes = client
-            .fetch_own_nodes()
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
         let parent = nodes
             .get_node_by_handle(&parent_handle)
             .context("MEGA destination folder is missing")?;
-        let progress = self.progress.lock().await.clone();
         let sent = self.sent.clone();
         let reader = ProgressReader {
             inner: file.compat(),
+            limiter: Some(self.upload_limiter.clone()),
+            delay: None,
             on_progress: Box::new(move |delta| {
-                let total = {
-                    let mut total = sent.lock().unwrap();
-                    *total += delta;
-                    *total
-                };
-                let _ = total;
-                if let Some(callback) = &progress {
-                    callback(delta);
+                {
+                    let mut total = sent.lock().unwrap_or_else(|e| e.into_inner());
+                    *total = total.saturating_add(delta);
+                }
+                // Returning `false` aborts the upload (the user cancelled this transfer).
+                match &on_progress {
+                    Some(callback) => callback(delta),
+                    None => true,
                 }
             }),
         };
         client
             .upload_node(parent, name, size, reader, LastModified::Set(modified))
             .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+            .map_err(map_mega_error)?;
         Ok(size)
     }
 
@@ -445,10 +666,7 @@ impl MegaClient {
         let Some(dir_handle) = dir_handle else {
             return Ok(None);
         };
-        let nodes = client
-            .fetch_own_nodes()
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
         let Some(parent) = nodes.get_node_by_handle(&dir_handle) else {
             return Ok(None);
         };
@@ -460,59 +678,100 @@ impl MegaClient {
             .map(|n| n.handle().to_string()))
     }
 
-    pub async fn download_file(&self, remote_path: &str, local_path: &Path) -> anyhow::Result<()> {
+    /// Downloads the node at `remote_path` to `local_path` through a temporary file in the same
+    /// folder, so an interrupted download never leaves a truncated file under the final name.
+    /// When `expected_sha256` is given the downloaded content is verified against it.
+    pub async fn download_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let expected = expected_sha256.filter(|h| !h.is_empty());
         let guard = self.inner.lock().await;
         let client = guard
             .as_ref()
             .context("Sign in to MEGA before restoring files")?;
         let handle = Self::find_handle(client, remote_path)
             .await?
-            .context("Version is no longer available on MEGA")?;
-        let nodes = client
-            .fetch_own_nodes()
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+            .with_context(|| format!("Version is no longer available on MEGA: {}", remote_path))?;
+        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
         let node = nodes
             .get_node_by_handle(&handle)
             .context("MEGA version node is missing")?;
         if let Some(parent) = local_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::create_dir_all(crate::util::long_path(parent)).await?;
         }
-        let tmp = local_path.with_extension("tmp");
-        let file = std::fs::File::create(&tmp)?;
-        let mut writer = futures::io::AllowStdIo::new(file);
-        client
-            .download_node(node, &mut writer)
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
-        drop(writer);
-        match std::fs::rename(&tmp, local_path) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                let _ = std::fs::remove_file(local_path);
-                std::fs::rename(&tmp, local_path).map_err(Into::into)
+        let file_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string());
+        let tmp = local_path.with_file_name(format!(
+            "{}.{}.{}.msu-part",
+            file_name,
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let tmp_lp = crate::util::long_path(&tmp);
+        let dst_lp = crate::util::long_path(local_path);
+        let result: anyhow::Result<u64> = async {
+            let file = tokio::fs::File::create(&tmp_lp).await?;
+            let mut writer = ThrottledWriter {
+                inner: file.compat_write(),
+                limiter: self.download_limiter.clone(),
+                delay: None,
+            };
+            client
+                .download_node(node, &mut writer)
+                .await
+                .map_err(map_mega_error)?;
+            writer.flush().await?;
+            drop(writer);
+            if let Some(expected) = expected {
+                let tmp_for_hash = tmp.clone();
+                let actual = tokio::task::spawn_blocking(move || crate::util::sha256_file(&tmp_for_hash))
+                    .await
+                    .context("Checksum task failed")??;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(anyhow!(
+                        "The downloaded file failed its integrity check (expected {}, got {}). Nothing was changed on disk; try again.",
+                        &expected[..expected.len().min(12)],
+                        &actual[..actual.len().min(12)]
+                    ));
+                }
             }
+            let size = tokio::fs::metadata(&tmp_lp).await?.len();
+            // Windows refuses to rename over an existing file, so replace explicitly.
+            if tokio::fs::rename(&tmp_lp, &dst_lp).await.is_err() {
+                let _ = tokio::fs::remove_file(&dst_lp).await;
+                tokio::fs::rename(&tmp_lp, &dst_lp).await?;
+            }
+            Ok(size)
         }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_lp).await;
+        }
+        result
     }
 
-    pub async fn delete_file(&self, remote_path: &str) -> anyhow::Result<()> {
+    /// Deletes the file or folder at `remote_path`. Returns `Ok(false)` when it is already gone
+    /// from MEGA (so callers can clean up their bookkeeping), `Ok(true)` when it was deleted now.
+    pub async fn delete_file(&self, remote_path: &str) -> anyhow::Result<bool> {
         let guard = self.inner.lock().await;
         let client = guard.as_ref().context("Sign in to MEGA")?;
-        let handle = Self::find_handle(client, remote_path)
-            .await?
-            .context("MEGA file is missing")?;
-        let nodes = client
-            .fetch_own_nodes()
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
-        let node = nodes
-            .get_node_by_handle(&handle)
-            .context("MEGA node is missing")?;
-        client
-            .delete_node(node)
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
-        Ok(())
+        let Some(handle) = Self::find_handle(client, remote_path).await? else {
+            return Ok(false);
+        };
+        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
+        let Some(node) = nodes.get_node_by_handle(&handle) else {
+            return Ok(false);
+        };
+        match client.delete_node(node).await {
+            Ok(()) => Ok(true),
+            Err(mega::Error::MegaError { code: mega::ErrorCode::ENOENT, .. }) => Ok(false),
+            Err(e) => Err(map_mega_error(e)),
+        }
     }
 
     pub async fn rename_folder(&self, old_path: &str, new_path: &str) -> anyhow::Result<bool> {
@@ -525,10 +784,7 @@ impl MegaClient {
         if Self::find_handle(client, new_path).await?.is_some() {
             return Ok(false);
         }
-        let nodes = client
-            .fetch_own_nodes()
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
         let node = nodes
             .get_node_by_handle(&handle)
             .context("MEGA node is missing")?;
@@ -536,7 +792,7 @@ impl MegaClient {
         client
             .rename_node(node, name)
             .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+            .map_err(map_mega_error)?;
         Ok(true)
     }
 
@@ -546,10 +802,7 @@ impl MegaClient {
         let handle = Self::find_handle(client, remote_path)
             .await?
             .context("MEGA folder is missing")?;
-        let nodes = client
-            .fetch_own_nodes()
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
         let node = nodes
             .get_node_by_handle(&handle)
             .context("MEGA folder node is missing")?;
@@ -567,10 +820,39 @@ impl MegaClient {
     }
 }
 
+/// A pending speed-limit pause. Boxed because `tokio::time::Sleep` is not `Unpin`.
+type Delay = std::pin::Pin<Box<tokio::time::Sleep>>;
+
+/// Polls the pending speed-limit pause, if any. Returns `Pending` while the pause is still active.
+fn poll_delay(delay: &mut Option<Delay>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+    if let Some(sleep) = delay.as_mut() {
+        match std::future::Future::poll(sleep.as_mut(), cx) {
+            std::task::Poll::Ready(()) => *delay = None,
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        }
+    }
+    std::task::Poll::Ready(())
+}
+
+/// Starts a pause of `wait` and registers `cx`'s waker so the task wakes when it ends.
+fn schedule_delay(slot: &mut Option<Delay>, wait: Duration, cx: &mut std::task::Context<'_>) {
+    if wait.is_zero() {
+        return;
+    }
+    let mut sleep: Delay = Box::pin(tokio::time::sleep(wait));
+    if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
+        *slot = Some(sleep);
+    }
+}
+
 struct ProgressReader<R> {
     inner: R,
+    /// Optional speed limiter polled after every chunk.
+    limiter: Option<Arc<RateLimiter>>,
+    delay: Option<Delay>,
     /// Called with the number of bytes read by each successful poll (a delta, not a running total).
-    on_progress: Box<dyn Fn(u64) + Send + Sync>,
+    /// Returning `false` stops the transfer with an `Interrupted` I/O error.
+    on_progress: Box<dyn Fn(u64) -> bool + Send + Sync>,
 }
 
 impl<R: futures::io::AsyncRead + Unpin> futures::io::AsyncRead for ProgressReader<R> {
@@ -580,11 +862,24 @@ impl<R: futures::io::AsyncRead + Unpin> futures::io::AsyncRead for ProgressReade
         buf: &mut [u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = &mut *self;
+        // Throttle: while the speed-limit pause is running, do not read the next chunk yet.
+        if poll_delay(&mut this.delay, cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
         let pinned = std::pin::Pin::new(&mut this.inner);
         match pinned.poll_read(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => {
                 if n > 0 {
-                    (this.on_progress)(n as u64);
+                    if !(this.on_progress)(n as u64) {
+                        return std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "transfer cancelled",
+                        )));
+                    }
+                    if let Some(limiter) = &this.limiter {
+                        let wait = limiter.reserve(n as u64);
+                        schedule_delay(&mut this.delay, wait, cx);
+                    }
                 }
                 std::task::Poll::Ready(Ok(n))
             }
@@ -593,10 +888,59 @@ impl<R: futures::io::AsyncRead + Unpin> futures::io::AsyncRead for ProgressReade
     }
 }
 
+/// Wrapper around the download writer that pauses between chunks to honour the download speed
+/// limit.
+struct ThrottledWriter<W> {
+    inner: W,
+    limiter: Arc<RateLimiter>,
+    delay: Option<Delay>,
+}
+
+impl<W: futures::io::AsyncWrite + Unpin> futures::io::AsyncWrite for ThrottledWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        if poll_delay(&mut this.delay, cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        let res = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &res {
+            let wait = this.limiter.reserve(*n as u64);
+            schedule_delay(&mut this.delay, wait, cx);
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if poll_delay(&mut this.delay, cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_close(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if poll_delay(&mut this.delay, cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut this.inner).poll_close(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::io::AsyncReadExt;
+    use futures::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn normalize_path_handles_separators() {
@@ -612,14 +956,104 @@ mod tests {
         let (s, c) = (seen.clone(), calls.clone());
         let mut reader = ProgressReader {
             inner: futures::io::Cursor::new(vec![7u8; 10_000]),
+            limiter: None,
+            delay: None,
             on_progress: Box::new(move |d| {
                 s.fetch_add(d, Ordering::SeqCst);
                 c.fetch_add(1, Ordering::SeqCst);
+                true
             }),
         };
         let mut out = Vec::new();
         futures::executor::block_on(reader.read_to_end(&mut out)).unwrap();
         assert_eq!(out.len(), 10_000);
         assert_eq!(seen.load(Ordering::SeqCst), 10_000); // sum of deltas == file size
+    }
+
+    #[test]
+    fn progress_reader_stops_when_callback_returns_false() {
+        let mut reader = ProgressReader {
+            inner: futures::io::Cursor::new(vec![1u8; 64]),
+            limiter: None,
+            delay: None,
+            on_progress: Box::new(|_| false),
+        };
+        let mut out = Vec::new();
+        let err = futures::executor::block_on(reader.read_to_end(&mut out)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rate_limiter_is_unlimited_by_default_and_paces_bytes() {
+        let limiter = RateLimiter::new();
+        assert_eq!(limiter.limit_kbps(), 0);
+        assert_eq!(limiter.reserve(1_000_000), Duration::ZERO);
+
+        limiter.set_kbps(100); // 100 KB/s = 102_400 bytes/s
+        assert_eq!(limiter.limit_kbps(), 100);
+        let t0 = Instant::now();
+        // First chunk: the schedule starts "now", so it waits one chunk's worth.
+        let first = limiter.reserve_at(102_400, t0);
+        assert!((first.as_millis() as i64 - 1000).abs() <= 2, "{:?}", first);
+        // A second chunk reserved immediately is queued behind the first: 1 s + 1 s.
+        let second = limiter.reserve_at(102_400, t0);
+        assert!((second.as_millis() as i64 - 2000).abs() <= 2, "{:?}", second);
+        // After the connection sat idle longer than the schedule, it starts fresh.
+        let later = limiter.reserve_at(102_400, t0 + Duration::from_secs(30));
+        assert!((later.as_millis() as i64 - 1000).abs() <= 2, "{:?}", later);
+        // Zero removes the limit again.
+        limiter.set_kbps(0);
+        assert_eq!(limiter.reserve_at(1_000_000, t0), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn throttled_reader_and_writer_slow_transfers_down() {
+        // 64 KB/s: reading 32 KB must take roughly half a second.
+        let limiter = Arc::new(RateLimiter::new());
+        limiter.set_kbps(64);
+        let mut reader = ProgressReader {
+            inner: futures::io::Cursor::new(vec![0u8; 32 * 1024]),
+            limiter: Some(limiter.clone()),
+            delay: None,
+            on_progress: Box::new(|_| true),
+        };
+        let start = Instant::now();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        let read_elapsed = start.elapsed();
+        assert_eq!(out.len(), 32 * 1024);
+        assert!(read_elapsed >= Duration::from_millis(400), "read took {:?}", read_elapsed);
+
+        // Same for a throttled download writer.
+        let mut writer = ThrottledWriter {
+            inner: Vec::new(),
+            limiter,
+            delay: None,
+        };
+        let start = Instant::now();
+        for _ in 0..8 {
+            writer.write_all(&[1u8; 4096]).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+        let write_elapsed = start.elapsed();
+        assert_eq!(writer.inner.len(), 32 * 1024);
+        assert!(write_elapsed >= Duration::from_millis(400), "write took {:?}", write_elapsed);
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn session_errors_are_typed_not_text_matched() {
+        let expired = map_mega_error(mega::Error::MegaError { code: mega::ErrorCode::ESID });
+        assert!(is_session_error(&expired));
+        let missing = map_mega_error(mega::Error::MegaError { code: mega::ErrorCode::ENOENT });
+        assert!(!is_session_error(&missing));
+        // A path that merely contains "-15" or "session" must not be treated as an expired session.
+        let text = anyhow!("size-1500-session-file.txt failed");
+        assert!(!is_session_error(&text));
     }
 }

@@ -1025,6 +1025,12 @@
         { icon: 'refresh', label: 'Update / rescan', fn: () => rescanFolder(target.folder) }
       );
       if (isRoot) entries.push({ icon: 'folder', label: 'Relocate folder&hellip;', fn: () => relocateFolder(target.folder) });
+      if (isRoot) entries.push({ icon: 'cloud', label: 'MEGA destination&hellip;', fn: () => changeFolderRemote(target.folder) });
+      if (isRoot) entries.push({
+        icon: target.folder.enabled === false ? 'play' : 'pause',
+        label: target.folder.enabled === false ? 'Resume syncing this folder' : 'Pause syncing this folder (keep in MEGA)',
+        fn: () => toggleFolderEnabled(target.folder)
+      });
       if (isRoot) entries.push({ icon: 'trash', label: 'Remove from backup', cls: 'danger', fn: () => removeFolder(target.folder) });
     }
     const folderId = target.folder ? target.folder.id : target.folderId;
@@ -1173,6 +1179,43 @@
       applyStatus(await post('app.scanFolder', { folderId: folder.id }));
       toast('Folder queued for rescan', 'success');
       if (state.files.folderId === folder.id) openFolder(folder, state.files.prefix, state.files.crumbs.slice());
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  // Selective placement: store this folder under its own MEGA destination folder.
+  async function changeFolderRemote(folder) {
+    const root = await askPrompt({
+      title: 'MEGA destination',
+      text: `Where should "${folder.localPath}" be backed up inside MEGA? Use a path such as /Backups/Work. Existing files stay where they are; new uploads go to the new folder.`,
+      value: folder.remoteRoot || '/Apps/MegaSyncUnlocked',
+      placeholder: '/Backups/Work',
+      okText: 'Save destination'
+    });
+    if (!root) return;
+    try {
+      applyStatus(await post('app.setFolderRemote', { id: folder.id, remoteRoot: root }));
+      toast('MEGA destination updated', 'success');
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  // Selective sync: pause or resume one folder without removing it or its history.
+  async function toggleFolderEnabled(folder) {
+    const enabling = folder.enabled === false;
+    if (!enabling) {
+      const sure = await askConfirm({
+        title: 'Pause syncing this folder?',
+        text: `"${folder.localPath}" will no longer be watched or uploaded. Files and versions already in MEGA are kept, and you can resume any time.`,
+        okText: 'Pause syncing'
+      });
+      if (!sure) return;
+    }
+    try {
+      applyStatus(await post('app.setFolderEnabled', { id: folder.id, enabled: enabling }));
+      toast(enabling ? 'Folder syncing resumed' : 'Folder syncing paused');
     } catch (e) {
       toast(e.message, 'error');
     }
@@ -1487,6 +1530,30 @@
       state.txSig = '';
       renderTransfers(state.status);
     });
+    // Per-transfer actions: Cancel stops an upload (the file stays pending), Retry starts it now.
+    const list = $('#txList');
+    if (list) list.addEventListener('click', async (e) => {
+      const b = e.target.closest('[data-tx-act]');
+      if (!b || b.disabled) return;
+      const id = Number(b.dataset.id);
+      const act = b.dataset.txAct;
+      b.disabled = true;
+      try {
+        if (act === 'cancel') {
+          await post('app.cancelTransfer', { id });
+          toast('Transfer cancelled. The file stays pending and will be retried later.', 'info');
+        } else if (act === 'retry') {
+          applyStatus(await post('app.retryTransfer', { id }));
+          toast('Retrying upload', 'info');
+        }
+      } catch (err) {
+        toast((err && err.message) || String(err), 'error');
+      } finally {
+        b.disabled = false;
+        state.txSig = '';
+        queueMicrotask(() => renderTransfers(state.status));
+      }
+    });
   }
 
   function txPercent(t) {
@@ -1507,17 +1574,20 @@
     const all = s.transfers || [];
     const view = state.txView;
     const shown = all.filter(t =>
-      view === 'active' ? t.state === 'active'
+      view === 'active' ? (t.state === 'active' || t.state === 'queued')
         : view === 'done' ? t.state === 'done'
-          : view === 'failed' ? t.state === 'failed' : true);
+          : view === 'failed' ? (t.state === 'failed' || t.state === 'cancelled') : true);
     const sig = view + '|' + JSON.stringify(shown.map(t => [t.id, t.state, t.done, t.finishedUtc]));
     if (state.txSig === sig) return;
     state.txSig = sig;
 
     const active = all.filter(t => t.state === 'active').length;
+    const queued = all.filter(t => t.state === 'queued').length;
     setText($('#txSub'), active
-      ? `${active} uploading now · ${all.length - active} recent`
-      : (all.length ? `${all.length} recent transfer(s)` : 'Nothing is uploading right now.'));
+      ? `${active} uploading now${queued ? ` · ${queued} queued` : ''} · ${all.length - active - queued} recent`
+      : (queued
+        ? `${queued} queued for upload · ${all.length - queued} recent`
+        : (all.length ? `${all.length} recent transfer(s)` : 'Nothing is uploading right now.')));
 
     list.replaceChildren();
     if (!shown.length) {
@@ -1536,15 +1606,26 @@
         const pct = txPercent(t);
         meta = `Uploading${t.size ? ' · ' + pct + '% · ' + fmtBytes(t.size) : ''}`;
         icon = 'refresh';
+      } else if (t.state === 'queued') {
+        meta = `Waiting for a free upload slot${t.size ? ' · ' + fmtBytes(t.size) : ''}`;
+        icon = 'clock';
       } else if (t.state === 'failed') {
         meta = `Failed · ${sanitize(t.error || 'Unknown error')}`;
         icon = 'warning';
+      } else if (t.state === 'cancelled') {
+        meta = 'Cancelled · kept pending, will retry later or press Retry';
+        icon = 'clock';
       } else {
         meta = `Transfer completed ${relTime(t.finishedUtc)}`;
         icon = 'check';
       }
       const bar = t.state === 'active'
         ? `<div class="tx-bar"><span style="width:${txPercent(t)}%"></span></div>` : '';
+      const running = t.state === 'active' || t.state === 'queued';
+      const action = running
+        ? `<button class="btn subtle tx-act" data-tx-act="cancel" data-id="${t.id}">Cancel</button>`
+        : (t.state === 'failed' || t.state === 'cancelled')
+          ? `<button class="btn subtle tx-act" data-tx-act="retry" data-id="${t.id}">Retry</button>` : '';
       row.innerHTML = `
         <div class="tx-file">${window.fileIcon ? window.fileIcon(t.name || t.path) : ''}</div>
         <div class="tx-main">
@@ -1552,6 +1633,7 @@
           <div class="tx-meta">${esc(meta)}</div>
           ${bar}
         </div>
+        ${action}
         <div class="tx-state"><span class="glyph">${window.ic ? window.ic(icon) : ''}</span></div>`;
       list.appendChild(row);
     });
@@ -1573,6 +1655,13 @@
     check('setBackupExeDll', s.backupExeDll);
     check('setStartMinimized', s.startMinimized);
     check('setStartWithWindows', s.startWithWindows);
+    check('setScheduleEnabled', !!s.scheduleEnabled);
+    set('setScheduleStart', s.scheduleStartHour ?? 0);
+    set('setScheduleEnd', s.scheduleEndHour ?? 0);
+    set('setUploadLimit', s.uploadSpeedLimitKbps ?? 0);
+    set('setDownloadLimit', s.downloadSpeedLimitKbps ?? 0);
+    set('setMaxUploadMb', s.maxUploadSizeMb ?? 0);
+    check('setAutoRetry', s.autoRetryUploads !== false);
   }
 
   function fillSettings(s) {
@@ -1603,7 +1692,14 @@
       startMinimized: checked('setStartMinimized'),
       startWithWindows: checked('setStartWithWindows'),
       excludeFolders: splitList(($('#setExcludeFolders') || {}).value),
-      excludePatterns: splitList(($('#setExcludePatterns') || {}).value)
+      excludePatterns: splitList(($('#setExcludePatterns') || {}).value),
+      scheduleEnabled: checked('setScheduleEnabled'),
+      scheduleStartHour: clamp(Math.round(num('setScheduleStart', 0)), 0, 23),
+      scheduleEndHour: clamp(Math.round(num('setScheduleEnd', 0)), 0, 23),
+      uploadSpeedLimitKbps: clamp(Math.round(num('setUploadLimit', 0) || 0), 0, 1048576),
+      downloadSpeedLimitKbps: clamp(Math.round(num('setDownloadLimit', 0) || 0), 0, 1048576),
+      maxUploadSizeMb: clamp(Math.round(num('setMaxUploadMb', 0) || 0), 0, 1048576),
+      autoRetryUploads: checked('setAutoRetry')
     };
   }
 
@@ -1728,6 +1824,37 @@
     });
   }
 
+  // In-app replacement for window.prompt() (not available in WebView2). Resolves to the trimmed
+  // text, or null when cancelled.
+  function askPrompt({ title, text = '', value = '', placeholder = '', okText = 'OK' } = {}) {
+    return new Promise((resolve) => {
+      const modal = $('#promptModal');
+      if (!modal) { resolve(null); return; }
+      const input = $('#promptInput');
+      setText($('#promptTitle'), title || 'Enter a value');
+      setText($('#promptText'), text);
+      input.value = value;
+      input.placeholder = placeholder;
+      $('#promptOk').textContent = okText;
+      modal.hidden = false;
+      const finish = (result) => {
+        modal.hidden = true;
+        document.removeEventListener('keydown', onKey, true);
+        ok.onclick = cancel.onclick = modal.onclick = null;
+        resolve(result);
+      };
+      const onKey = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null); }
+        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finish(input.value.trim() || null); }
+      };
+      document.addEventListener('keydown', onKey, true);
+      ok.onclick = () => finish(input.value.trim() || null);
+      cancel.onclick = () => finish(null);
+      modal.onclick = (e) => { if (e.target === modal) finish(null); };
+      requestAnimationFrame(() => { input.focus(); input.select(); });
+    });
+  }
+
   // In-app replacement for window.confirm(): same look as the other dialogs, never a browser popup.
   function askConfirm({ title, text, okText = 'OK', danger = false } = {}) {
     return new Promise((resolve) => {
@@ -1774,19 +1901,39 @@
     post('app.openUrl', { url: 'https://mega.io/pricing' }).catch(e => toast(e.message, 'error'));
   }
 
+  const MFA_REQUIRED = 'MFA_REQUIRED:';
+
   async function login() {
     const email = $('#loginEmail').value.trim();
     const password = $('#loginPassword').value;
+    const codeField = $('#loginCodeField');
+    const codeInput = $('#loginCode');
+    const code = (codeInput && codeInput.value || '').trim();
     if (!email || !password) { toast('Enter email and password.', 'error'); return; }
+    if (codeField && !codeField.hidden && !code) {
+      toast('Enter the 6-digit code from your authenticator app.', 'error');
+      codeInput && codeInput.focus();
+      return;
+    }
     const btn = $('#btnLogin');
     if (btn.disabled) return;
     btn.disabled = true;
     try {
-      applyStatus(await post('app.login', { email, password }));
+      applyStatus(await post('app.login', { email, password, code }));
       $('#loginPassword').value = '';
+      if (codeInput) codeInput.value = '';
+      if (codeField) codeField.hidden = true;
       toast('Signed in to MEGA', 'success');
     } catch (e) {
-      toast(e.message, 'error');
+      const msg = String((e && e.message) || e || '');
+      if (msg.startsWith(MFA_REQUIRED)) {
+        // Account uses two-factor authentication: reveal the code field and keep the form ready.
+        if (codeField) codeField.hidden = false;
+        if (codeInput) { codeInput.focus(); if (code) codeInput.select(); }
+        toast(msg.slice(MFA_REQUIRED.length), code ? 'error' : 'info');
+      } else {
+        toast(msg, 'error');
+      }
     } finally {
       btn.disabled = false;
     }
@@ -2471,6 +2618,7 @@
       });
     };
     submitOnEnter('#loginPassword', login);
+    submitOnEnter('#loginCode', login);
     submitOnEnter('#loginEmail', () => {
       if ($('#loginPassword').value) login(); else $('#loginPassword').focus();
     });

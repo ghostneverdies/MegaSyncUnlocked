@@ -19,6 +19,10 @@ use crate::util::{is_excluded, is_self_path, normalize_rel, now_iso, parse_iso, 
 use crate::version::{self, SnapshotReason};
 use crate::{logger, settings};
 
+/// How long after a file disappears a newly appearing file with identical content in the same
+/// folder is treated as the same file renamed or moved.
+const RENAME_DETECT_MINUTES: i64 = 30;
+
 #[derive(Clone, Debug)]
 struct FsEvent {
     folder_id: i64,
@@ -66,11 +70,17 @@ pub struct SyncEngine {
     pub settings: Arc<std::sync::Mutex<AppSettings>>,
     pub transfers: SharedTransfers,
     runtime: Arc<Mutex<RuntimeState>>,
-    sem: Arc<Semaphore>,
+    /// Upload concurrency limiter. One permit is held per upload; the semaphore is replaced when
+    /// the `max_concurrent_uploads` setting changes.
+    sem: Arc<Mutex<Arc<Semaphore>>>,
     watchers: Arc<Mutex<HashMap<i64, RecommendedWatcher>>>,
     events_tx: mpsc::UnboundedSender<Event>,
     events_rx: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
     debounce: Arc<Mutex<HashMap<(i64, String), Instant>>>,
+    /// Folders whose directory tree changed and that need one (coalesced) rescan, with the time
+    /// it becomes due. Without this, unpacking a large archive would start one full scan per
+    /// created directory.
+    rescan_due: Arc<Mutex<HashMap<i64, Instant>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     fail_counts: Arc<Mutex<HashMap<String, i64>>>,
     started: Arc<AtomicBool>,
@@ -85,22 +95,35 @@ impl SyncEngine {
         transfers: SharedTransfers,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let concurrency = crate::util::clamp(
+            settings.lock().unwrap_or_else(|e| e.into_inner()).max_concurrent_uploads,
+            1,
+            16,
+        );
         Self {
             db,
             mega,
             settings,
             transfers,
             runtime: Arc::new(Mutex::new(RuntimeState::default())),
-            sem: Arc::new(Semaphore::new(16)),
+            sem: Arc::new(Mutex::new(Arc::new(Semaphore::new(concurrency as usize)))),
             watchers: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             events_rx: Mutex::new(Some(events_rx)),
             debounce: Arc::new(Mutex::new(HashMap::new())),
+            rescan_due: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             fail_counts: Arc::new(Mutex::new(HashMap::new())),
             started: Arc::new(AtomicBool::new(false)),
             app: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Applies a changed `max_concurrent_uploads` setting to new uploads. Uploads already running
+    /// keep their permit until they finish; the new limit applies from the next one.
+    pub async fn update_concurrency(&self, permits: u32) {
+        let permits = crate::util::clamp(permits, 1, 16) as usize;
+        *self.sem.lock().await = Arc::new(Semaphore::new(permits));
     }
 
     pub fn start(self: &Arc<Self>, app: AppHandle) {
@@ -146,6 +169,7 @@ impl SyncEngine {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut last_reconcile = Instant::now() - Duration::from_secs(20 * 60);
         let mut last_maintenance = Instant::now();
+        let mut schedule_was_open = true;
         loop {
             tick.tick().await;
             if let Err(e) = self.drain_events().await {
@@ -154,9 +178,29 @@ impl SyncEngine {
             if let Err(e) = self.process_debounced().await {
                 logger::log("warn", &format!("Debounced file handling failed: {}", e), None);
             }
+            if let Err(e) = self.process_rescans().await {
+                logger::log("warn", &format!("Directory rescan failed: {}", e), None);
+            }
             self.ensure_watchers().await;
 
-            if !self.is_paused() && !self.waiting_for_signin().await {
+            let schedule_open = settings::within_active_hours(
+                &self.settings_snapshot(),
+                settings::local_hour_now(),
+            );
+            if schedule_open && !schedule_was_open {
+                // The active-hours window just opened: catch up on everything that changed while
+                // automatic backups were paused, without waiting for the next reconcile.
+                last_reconcile = Instant::now() - Duration::from_secs(20 * 60);
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = engine.initial_scan_all().await {
+                        logger::log("warn", &format!("Scheduled catch-up scan failed: {}", e), None);
+                    }
+                });
+            }
+            schedule_was_open = schedule_open;
+
+            if !self.is_paused() && !self.waiting_for_signin().await && schedule_open {
                 if last_reconcile.elapsed() >= Duration::from_secs(20 * 60) {
                     last_reconcile = Instant::now();
                     let engine = self.clone();
@@ -218,15 +262,36 @@ impl SyncEngine {
         }
     }
 
+    /// Returns `path` relative to `root` (with `/` separators), or `None` when `path` is not
+    /// inside `root`. The comparison is ASCII-case-insensitive like Windows paths, but the
+    /// returned path keeps the real casing from disk. Earlier code lowercased both sides and then
+    /// sliced the original string with the lowercased length, which garbled paths containing
+    /// non-ASCII characters whose lowercase form has a different byte length (e.g. `İ`).
     fn relative_to(root: &Path, path: &Path) -> Option<String> {
-        let root_text = root.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
-        let path_text = path.to_string_lossy().replace('/', "\\").to_lowercase();
-        let prefix = format!("{}\\", root_text);
-        if !path_text.starts_with(&prefix) {
+        let root_text = root.to_string_lossy().replace('/', "\\");
+        let path_text = path.to_string_lossy().replace('/', "\\");
+        let root_trimmed = root_text.trim_end_matches('\\');
+        if root_trimmed.is_empty() {
             return None;
         }
-        let rel = path.to_string_lossy().replace('/', "\\")[root_text.len() + 1..].replace('\\', "/");
-        Some(normalize_rel(&rel))
+        let root_bytes = root_trimmed.as_bytes();
+        let path_bytes = path_text.as_bytes();
+        if path_bytes.len() <= root_bytes.len() {
+            return None;
+        }
+        if !path_bytes[..root_bytes.len()].eq_ignore_ascii_case(root_bytes) {
+            return None;
+        }
+        if path_bytes[root_bytes.len()] != b'\\' {
+            return None;
+        }
+        let rel = &path_text[root_bytes.len() + 1..];
+        let rel = normalize_rel(rel);
+        if rel.is_empty() {
+            None
+        } else {
+            Some(rel)
+        }
     }
 
     async fn drain_events(&self) -> anyhow::Result<()> {
@@ -237,10 +302,12 @@ impl SyncEngine {
         };
         while let Ok(event) = rx.try_recv() {
             let removed = matches!(event.kind, EventKind::Remove(_));
-            let directory = event
-                .paths
-                .iter()
-                .any(|p| p.is_dir() || matches!(event.kind, EventKind::Create(notify::event::CreateKind::Folder) | EventKind::Remove(notify::event::RemoveKind::Folder)));
+            let is_dir_event = matches!(
+                event.kind,
+                EventKind::Create(notify::event::CreateKind::Folder)
+                    | EventKind::Remove(notify::event::RemoveKind::Folder)
+            );
+            let settings = self.settings_snapshot();
             for path in event.paths {
                 if is_self_path(&path) {
                     continue;
@@ -252,27 +319,50 @@ impl SyncEngine {
                     let Some(rel) = Self::relative_to(Path::new(&folder.local_path), &path) else {
                         continue;
                     };
-                    if rel.is_empty() || is_excluded(&rel, &self.settings_snapshot()) {
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    let directory = path.is_dir() || is_dir_event;
+                    let excluded = is_excluded(&rel, &settings);
+                    if excluded && !removed {
                         continue;
                     }
                     let removed_path = removed
                         || !path.exists()
                         || matches!(event.kind, EventKind::Modify(notify::event::ModifyKind::Name(notify::event::RenameMode::From)));
-                    let key = (folder.id, rel.clone());
-                    self.debounce.lock().await.insert(
-                        key,
-                        Instant::now() + Duration::from_secs(self.settings_snapshot().debounce_seconds as u64),
-                    );
-                    let fs_event = FsEvent {
-                        folder_id: folder.id,
-                        rel,
-                        removed: removed_path,
-                        directory,
-                    };
-                    let engine = self.clone();
-                    tokio::spawn(async move {
-                        let _ = engine.handle_fs_event(fs_event).await;
-                    });
+                    if directory && !removed_path {
+                        // New directory (or a file moved into a directory): one coalesced rescan
+                        // of the folder picks up everything inside it after the tree settles.
+                        self.rescan_due
+                            .lock()
+                            .await
+                            .entry(folder.id)
+                            .or_insert_with(|| Instant::now() + Duration::from_secs(10));
+                        continue;
+                    }
+                    if removed_path {
+                        // Deletions are recorded quickly so the UI's Recycle bin is up to date,
+                        // and they still go through the debounce queue (a rename emits a delete
+                        // for the old name followed by events for the new one).
+                        let fs_event = FsEvent {
+                            folder_id: folder.id,
+                            rel: rel.clone(),
+                            removed: true,
+                            directory,
+                        };
+                        let engine = self.clone();
+                        tokio::spawn(async move {
+                            let _ = engine.handle_fs_event(fs_event).await;
+                        });
+                    }
+                    if !excluded {
+                        // Content changes wait for the debounce window before anything is hashed
+                        // or uploaded, so a file being written is not snapshotted mid-save.
+                        self.debounce.lock().await.insert(
+                            (folder.id, rel),
+                            Instant::now() + Duration::from_secs(settings.debounce_seconds as u64),
+                        );
+                    }
                     break;
                 }
             }
@@ -280,17 +370,40 @@ impl SyncEngine {
         Ok(())
     }
 
-    async fn handle_fs_event(&self, event: FsEvent) -> anyhow::Result<()> {
-        if event.directory && !event.removed {
-            let engine = self.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                if let Some(folder) = engine.db.get_folder(event.folder_id).ok().flatten() {
-                    let _ = engine.initial_scan(&folder).await;
-                }
-            });
+    async fn process_rescans(&self) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let due: Vec<i64> = {
+            let mut map = self.rescan_due.lock().await;
+            let due: Vec<i64> = map.iter().filter(|(_, at)| **at <= now).map(|(id, _)| *id).collect();
+            for id in &due {
+                map.remove(id);
+            }
+            due
+        };
+        if due.is_empty() {
             return Ok(());
         }
+        if self.is_paused() || self.waiting_for_signin().await {
+            // Try again later rather than dropping the rescan.
+            let mut map = self.rescan_due.lock().await;
+            for id in due {
+                map.entry(id).or_insert_with(|| Instant::now() + Duration::from_secs(30));
+            }
+            return Ok(());
+        }
+        for folder_id in due {
+            if let Some(folder) = self.db.get_folder(folder_id)? {
+                if folder.enabled && Path::new(&folder.local_path).is_dir() {
+                    if let Err(e) = self.initial_scan(&folder).await {
+                        logger::log("warn", &format!("Directory rescan failed: {}", e), Some(&folder.local_path));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_fs_event(&self, event: FsEvent) -> anyhow::Result<()> {
         if event.removed {
             if let Some(file) = self.db.get_file_by_rel(event.folder_id, &event.rel)? {
                 self.db.mark_deleted(file.id)?;
@@ -330,9 +443,58 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Inserts a new file row and returns it with its assigned id.
+    fn new_file_row(
+        &self,
+        folder_id: i64,
+        rel: &str,
+        size: i64,
+        modified: &str,
+        hash: &str,
+    ) -> anyhow::Result<FileRow> {
+        let file = FileRow {
+            id: 0,
+            folder_id,
+            rel_path: rel.to_string(),
+            state: "New".to_string(),
+            size,
+            last_write_utc: Some(modified.to_string()),
+            last_hash: Some(hash.to_string()),
+            last_snapshot_hash: None,
+            last_snapshot_utc: None,
+            next_snapshot_allowed_utc: None,
+            pending_snapshot: true,
+            remote_current_node_id: None,
+            deleted_local_utc: None,
+            updated_utc: Some(now_iso()),
+            version_count: 0,
+        };
+        let id = self.db.upsert_file(&file)?;
+        self.db.get_file(id)?.context("Could not read file row")
+    }
+
     async fn process_file(&self, folder_id: i64, rel: &str, reason: &str, forced: bool) -> anyhow::Result<()> {
         let settings = self.settings_snapshot();
         if settings.paused && !forced {
+            return Ok(());
+        }
+        // Active-hours schedule: outside the chosen window automatic work waits. Manual actions
+        // (forced scans, snapshots, retries) always go through.
+        if !forced
+            && reason != "manual"
+            && !settings::within_active_hours(&settings, settings::local_hour_now())
+        {
+            return Ok(());
+        }
+        if let Some((expected, current)) = self.import_account_mismatch().await {
+            let msg = format!(
+                "Uploads blocked: this vault was imported from {}, but you are signed in as {}. Sign in as {} to resume.",
+                expected, current, expected
+            );
+            let mut runtime = self.runtime.lock().await;
+            if runtime.last_error.as_deref() != Some(msg.as_str()) {
+                runtime.last_error = Some(msg);
+            }
             return Ok(());
         }
         let folder = self
@@ -349,46 +511,114 @@ impl SyncEngine {
             return Ok(());
         }
 
-        let before = std::fs::metadata(&local)?;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let after = std::fs::metadata(&local)?;
-        if before.len() != after.len() || before.modified()? != after.modified()? {
-            // Still being written: re-queue through the debounce map instead of recursing,
-            // so the periodic debounce pass picks it up once it has settled.
-            self.debounce
-                .lock()
-                .await
-                .insert((folder_id, rel.clone()), Instant::now() + Duration::from_secs(2));
-            return Ok(());
+        // Stat, settle, stat again and hash on a blocking thread: hashing a large file can take
+        // seconds and must not stall the async runtime that also serves the UI and uploads.
+        enum Probe {
+            Unstable,
+            Ready { size: i64, modified: String, hash: String },
         }
-
-        let hash = sha256_file(&local)?;
-        let size = after.len() as i64;
-        let modified = DateTime::<Utc>::from(after.modified()?).to_rfc3339();
-        let mut file = match self.db.get_file_by_rel(folder_id, &rel)? {
-            Some(file) => file,
-            None => {
-                let file = FileRow {
-                    id: 0,
-                    folder_id,
-                    rel_path: rel.clone(),
-                    state: "New".to_string(),
-                    size,
-                    last_write_utc: Some(modified.clone()),
-                    last_hash: Some(hash.clone()),
-                    last_snapshot_hash: None,
-                    last_snapshot_utc: None,
-                    next_snapshot_allowed_utc: None,
-                    pending_snapshot: true,
-                    remote_current_node_id: None,
-                    deleted_local_utc: None,
-                    updated_utc: Some(now_iso()),
-                    version_count: 0,
+        let probe = {
+            let local = local.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<Probe> {
+                let before = crate::util::metadata(&local)?;
+                std::thread::sleep(Duration::from_millis(250));
+                let after = match crate::util::metadata(&local) {
+                    Ok(m) => m,
+                    Err(_) => return Ok(Probe::Unstable),
                 };
-                let id = self.db.upsert_file(&file)?;
-                self.db.get_file(id)?.context("Could not read file row")?
+                if before.len() != after.len() || before.modified()? != after.modified()? {
+                    return Ok(Probe::Unstable);
+                }
+                let hash = sha256_file(&local)?;
+                Ok(Probe::Ready {
+                    size: after.len() as i64,
+                    modified: DateTime::<Utc>::from(after.modified()?).to_rfc3339(),
+                    hash,
+                })
+            })
+            .await
+            .context("File probe task failed")??
+        };
+        let (size, modified, hash) = match probe {
+            Probe::Ready { size, modified, hash } => (size, modified, hash),
+            Probe::Unstable => {
+                // Still being written: re-queue through the debounce map instead of recursing,
+                // so the periodic debounce pass picks it up once it has settled.
+                self.debounce
+                    .lock()
+                    .await
+                    .insert((folder_id, rel.clone()), Instant::now() + Duration::from_secs(2));
+                return Ok(());
             }
         };
+        let mut file = match self.db.get_file_by_rel(folder_id, &rel)? {
+            Some(mut file) => {
+                if file.rel_path != rel {
+                    // Same file, different letter case (`Notes.txt` -> `notes.txt`): Windows paths
+                    // are case-insensitive, so the row must be renamed rather than duplicated.
+                    self.db.rename_file_path(file.id, &rel)?;
+                    file.rel_path = rel.clone();
+                    let _ = self.db.add_activity(
+                        "info",
+                        &format!("Name case changed: {}", rel),
+                        Some(&rel),
+                    );
+                }
+                file
+            }
+            None => {
+                // Rename detection: a file whose content (hash and size) matches a file that was
+                // moved away or deleted in this folder within the last half hour is treated as the
+                // same file under a new name. Its row is revived, so version history and the
+                // remote link carry over and identical content is not uploaded again.
+                let since = (Utc::now() - chrono::Duration::minutes(RENAME_DETECT_MINUTES)).to_rfc3339();
+                if let Some(moved) = self
+                    .db
+                    .find_recent_deleted_by_hash(folder_id, &hash, size, &since)?
+                {
+                    if self.db.rename_file_path(moved.id, &rel).is_ok() {
+                        let mut revived = moved;
+                        revived.rel_path = rel.clone();
+                        revived.deleted_local_utc = None;
+                        let _ = self.db.add_activity(
+                            "info",
+                            &format!("Rename or move detected: {}", rel),
+                            Some(&rel),
+                        );
+                        revived
+                    } else {
+                        self.new_file_row(folder_id, &rel, size, &modified, &hash)?
+                    }
+                } else {
+                    self.new_file_row(folder_id, &rel, size, &modified, &hash)?
+                }
+            }
+        };
+
+        // "Max file size to upload" setting: files above the limit are skipped (never uploaded)
+        // and recorded once in Activity so the user knows why they are missing in MEGA.
+        let max_upload_bytes = settings.max_upload_size_mb as i64 * 1024 * 1024;
+        if max_upload_bytes > 0 && size > max_upload_bytes {
+            if file.state != "TooLarge" || file.pending_snapshot {
+                file.state = "TooLarge".to_string();
+                file.size = size;
+                file.last_hash = Some(hash);
+                file.last_write_utc = Some(modified);
+                file.pending_snapshot = false;
+                file.deleted_local_utc = None;
+                file.updated_utc = Some(now_iso());
+                self.db.upsert_file(&file)?;
+                self.db.add_activity(
+                    "info",
+                    &format!(
+                        "Not uploaded: larger than the {} MB limit set in Settings (files over the limit are skipped)",
+                        settings.max_upload_size_mb
+                    ),
+                    Some(&rel),
+                )?;
+            }
+            return Ok(());
+        }
 
         let changed = file.last_snapshot_hash.as_deref() != Some(hash.as_str());
         if !changed {
@@ -439,6 +669,20 @@ impl SyncEngine {
         reason: SnapshotReason,
         known_hash: Option<&str>,
     ) -> anyhow::Result<()> {
+        // Last line of defence: never upload anything into an account other than the one this
+        // vault was imported from. The file stays pending and uploads once the right account
+        // signs in. (All callers check earlier too; this covers direct snapshot spawns.)
+        if let Some((expected, current)) = self.import_account_mismatch().await {
+            let msg = format!(
+                "Uploads blocked: this vault was imported from {}, but you are signed in as {}. Sign in as {} to resume.",
+                expected, current, expected
+            );
+            let mut runtime = self.runtime.lock().await;
+            if runtime.last_error.as_deref() != Some(msg.as_str()) {
+                runtime.last_error = Some(msg);
+            }
+            return Ok(());
+        }
         let key = format!("{}|{}", file.folder_id, file.rel_path.to_lowercase());
         {
             let mut in_flight = self.in_flight.lock().await;
@@ -452,87 +696,29 @@ impl SyncEngine {
             runtime.last_error = None;
         }
 
-        let permits = self.settings_snapshot().max_concurrent_uploads.max(1) as usize;
-        let _permit = self
-            .sem
-            .clone()
-            .acquire_many_owned(permits as u32)
-            .await
-            .context("Upload semaphore closed")?;
-        let tx = self.transfers.lock().unwrap_or_else(|e| e.into_inner()).begin(&file.rel_path, file.size as u64);
-
-        // Feed live byte counts into the transfer tracker. Uploads hold every permit, so only one
-        // file is in flight and a single hook is enough. The UI scales progress against size * 2
-        // (the C# SDK read each file twice), so a single pass counts double to reach 100%.
-        let progress: Arc<dyn Fn(u64) + Send + Sync> = {
-            let transfers = self.transfers.clone();
-            let engine = self.clone();
-            Arc::new(move |delta: u64| {
-                let raise = transfers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .add_bytes(tx, delta.saturating_mul(2));
-                if raise {
-                    let engine = engine.clone();
-                    tokio::spawn(async move { engine.emit_status().await });
-                }
-            })
+        // Register the upload as queued so it shows up immediately, then wait for a free slot.
+        // One permit per upload, so up to `max_concurrent_uploads` files upload in parallel.
+        let tx = self
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue(file.id, file.folder_id, &file.rel_path, file.size.max(0) as u64);
+        self.emit_status().await;
+        let sem = self.sem.lock().await.clone();
+        let permit = sem.acquire_owned().await;
+        let outcome: Result<(), anyhow::Error> = match permit {
+            Err(_) => Err(anyhow!("Upload queue was closed")),
+            Ok(_permit) => self
+                .run_upload(&folder, &file, &local, reason, known_hash, &key, tx)
+                .await,
         };
-        self.mega.set_progress_callback(Some(progress)).await;
-
-        let result = if !self.mega.is_signed_in().await {
-            if !self.mega.reauthenticate().await.unwrap_or(false) {
-                Err(anyhow!("MEGA not signed in"))
-            } else {
-                self.runtime.lock().await.session_expired = false;
-                self.do_snapshot_inner(&folder, &file, &local, reason, known_hash).await
-            }
-        } else {
-            self.do_snapshot_inner(&folder, &file, &local, reason, known_hash).await
-        };
-
-        self.mega.set_progress_callback(None).await;
-
-        match result {
-            Ok(()) => {
-                self.transfers.lock().unwrap_or_else(|e| e.into_inner()).complete(tx);
-                let mut runtime = self.runtime.lock().await;
-                runtime.last_sync = Some(now_iso());
-                runtime.last_error = None;
-            }
-            Err(e) => {
-                self.transfers.lock().unwrap_or_else(|e| e.into_inner()).fail(tx, &e.to_string());
-                let message = e.to_string();
-                let mut runtime = self.runtime.lock().await;
-                runtime.last_error = Some(message.clone());
-                if Self::is_session_error(&message) {
-                    runtime.session_expired = true;
-                    let engine = self.clone();
-                    drop(runtime);
-                    tokio::spawn(async move { engine.on_session_lost().await });
-                } else {
-                    let failures = {
-                        let mut f = self.fail_counts.lock().await;
-                        let n = f.entry(key.clone()).or_insert(0);
-                        *n += 1;
-                        *n
-                    };
-                    let backoff = Self::backoff(failures);
-                    if let Ok(Some(mut current)) = self.db.get_file(file.id) {
-                        current.state = "Error".to_string();
-                        current.pending_snapshot = true;
-                        current.next_snapshot_allowed_utc =
-                            Some((Utc::now() + backoff).to_rfc3339());
-                        current.updated_utc = Some(now_iso());
-                        let _ = self.db.upsert_file(&current);
-                    }
-                    let _ = self.db.add_activity(
-                        "error",
-                        &format!("Snapshot failed: {}", message),
-                        Some(&file.rel_path),
-                    );
-                }
-            }
+        // `outcome` is handled inside run_upload for every real upload; only a closed queue gets
+        // here with an error.
+        if let Err(e) = outcome {
+            self.transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fail(tx, &e.to_string());
         }
 
         self.in_flight.lock().await.remove(&key);
@@ -544,6 +730,205 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Runs one queued transfer: starts it, uploads with live progress, and records the result
+    /// (done, failed with backoff, cancelled, or session lost).
+    async fn run_upload(
+        &self,
+        folder: &WatchedFolderRow,
+        file: &FileRow,
+        local: &Path,
+        reason: SnapshotReason,
+        known_hash: Option<&str>,
+        key: &str,
+        tx: i64,
+    ) -> anyhow::Result<()> {
+        let cancelled_before_start = {
+            let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
+            if transfers.is_cancelled(tx) {
+                true
+            } else {
+                transfers.start(tx);
+                false
+            }
+        };
+        if cancelled_before_start {
+            // Cancelled while waiting for a slot: never touch MEGA.
+            self.defer_after_cancel(file, key).await;
+            return Ok(());
+        }
+        self.emit_status().await;
+
+        // Feed this upload's live byte counts into the transfer tracker. The callback is passed to
+        // this upload only, so several uploads can run at once without mixing up their progress.
+        // The UI scales progress against size * 2 (the legacy SDK read each file twice), so a
+        // single pass counts double to reach 100%. Returning `false` aborts the upload when the
+        // user cancelled this transfer.
+        let progress: Arc<dyn Fn(u64) -> bool + Send + Sync> = {
+            let transfers = self.transfers.clone();
+            let engine = self.clone();
+            Arc::new(move |delta: u64| {
+                let mut tracker = transfers.lock().unwrap_or_else(|e| e.into_inner());
+                if tracker.is_cancelled(tx) {
+                    return false;
+                }
+                let raise = tracker.add_bytes(tx, delta.saturating_mul(2));
+                drop(tracker);
+                if raise {
+                    let engine = engine.clone();
+                    tokio::spawn(async move { engine.emit_status().await });
+                }
+                true
+            })
+        };
+
+        let result = if !self.mega.is_signed_in().await {
+            if !self.mega.reauthenticate().await.unwrap_or(false) {
+                Err(anyhow!("MEGA not signed in"))
+            } else {
+                self.runtime.lock().await.session_expired = false;
+                self.do_snapshot_inner(folder, file, local, reason, known_hash, Some(progress.clone())).await
+            }
+        } else {
+            self.do_snapshot_inner(folder, file, local, reason, known_hash, Some(progress.clone())).await
+        };
+
+        let cancelled = self
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_cancelled(tx);
+        match result {
+            Ok(()) if !cancelled => {
+                self.transfers.lock().unwrap_or_else(|e| e.into_inner()).complete(tx);
+                // A success clears earlier failures so the next hiccup starts with a short backoff.
+                self.fail_counts.lock().await.remove(key);
+                let mut runtime = self.runtime.lock().await;
+                runtime.last_sync = Some(now_iso());
+                runtime.last_error = None;
+            }
+            Ok(()) => {
+                // Upload finished at the same moment the user pressed Cancel: the data is already
+                // in MEGA, so record it as done rather than pretending it was cancelled.
+                self.transfers.lock().unwrap_or_else(|e| e.into_inner()).complete(tx);
+                self.fail_counts.lock().await.remove(key);
+                let mut runtime = self.runtime.lock().await;
+                runtime.last_sync = Some(now_iso());
+                runtime.last_error = None;
+            }
+            Err(_) if cancelled => {
+                // The user stopped this upload. The tracker already shows "cancelled"; the file
+                // stays pending and is picked up again after the snapshot cooldown (or on Retry).
+                self.defer_after_cancel(file, key).await;
+            }
+            Err(e) => {
+                let session = crate::mega::is_session_error(&e);
+                let message = e.to_string();
+                self.transfers.lock().unwrap_or_else(|e| e.into_inner()).fail(tx, &message);
+                let mut runtime = self.runtime.lock().await;
+                runtime.last_error = Some(message.clone());
+                if session {
+                    runtime.session_expired = true;
+                    let engine = self.clone();
+                    drop(runtime);
+                    tokio::spawn(async move { engine.on_session_lost().await });
+                } else {
+                    let failures = {
+                        let mut f = self.fail_counts.lock().await;
+                        let n = f.entry(key.to_string()).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    let backoff = Self::backoff(failures);
+                    // With automatic retry switched off the file stays failed (not pending) until
+                    // the user presses Retry or the file changes again.
+                    let auto_retry = self.settings_snapshot().auto_retry_uploads;
+                    if let Ok(Some(mut current)) = self.db.get_file(file.id) {
+                        current.state = "Error".to_string();
+                        current.pending_snapshot = auto_retry;
+                        current.next_snapshot_allowed_utc = if auto_retry {
+                            Some((Utc::now() + backoff).to_rfc3339())
+                        } else {
+                            None
+                        };
+                        current.updated_utc = Some(now_iso());
+                        let _ = self.db.upsert_file(&current);
+                    }
+                    let _ = self.db.add_activity(
+                        "error",
+                        &format!("Snapshot failed: {}", message),
+                        Some(&file.rel_path),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// After a user cancel the change is kept pending but not retried immediately, so the file
+    /// is not uploaded again the next second.
+    async fn defer_after_cancel(&self, file: &FileRow, key: &str) {
+        let cooldown = self.settings_snapshot().snapshot_cooldown_minutes.max(5) as i64;
+        if let Ok(Some(mut current)) = self.db.get_file(file.id) {
+            current.state = "Pending".to_string();
+            current.pending_snapshot = true;
+            current.next_snapshot_allowed_utc = Some((Utc::now() + chrono::Duration::minutes(cooldown)).to_rfc3339());
+            current.updated_utc = Some(now_iso());
+            let _ = self.db.upsert_file(&current);
+        }
+        self.fail_counts.lock().await.remove(key);
+        let _ = self.db.add_activity(
+            "info",
+            &format!("Upload cancelled; it will be retried in about {} minutes or when you press Retry", cooldown),
+            Some(&file.rel_path),
+        );
+    }
+
+    /// Cancels a queued or running transfer. Returns true when the transfer was still running.
+    pub async fn cancel_transfer(&self, transfer_id: i64) -> bool {
+        let cancelled = self
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel(transfer_id);
+        if cancelled {
+            self.emit_status().await;
+        }
+        cancelled
+    }
+
+    /// Retries a failed or cancelled transfer right away, ignoring its backoff and cooldown.
+    pub async fn retry_transfer(&self, transfer_id: i64) -> anyhow::Result<Value> {
+        if !self.mega.is_signed_in().await {
+            return Err(anyhow!("Sign in to MEGA first."));
+        }
+        let item = self
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(transfer_id)
+            .context("Transfer not found (it may have scrolled out of the list)")?;
+        if item.state == "active" || item.state == "queued" || item.state == "done" {
+            return Ok(self.status(false).await);
+        }
+        let file = self.db.get_file(item.file_id)?.context("File not found")?;
+        let folder = self.db.get_folder(item.folder_id)?.context("Folder not found")?;
+        let local = crate::util::safe_join(Path::new(&folder.local_path), &file.rel_path)
+            .context("Invalid file path")?;
+        if !local.is_file() {
+            return Err(anyhow!("The local file no longer exists"));
+        }
+        let mut file = file;
+        file.pending_snapshot = true;
+        file.next_snapshot_allowed_utc = None;
+        file.updated_utc = Some(now_iso());
+        self.db.upsert_file(&file)?;
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _ = engine.do_snapshot(folder, file, local, SnapshotReason::Manual, None).await;
+        });
+        Ok(self.status(false).await)
+    }
+
     async fn do_snapshot_inner(
         &self,
         folder: &WatchedFolderRow,
@@ -551,19 +936,15 @@ impl SyncEngine {
         local: &Path,
         reason: SnapshotReason,
         known_hash: Option<&str>,
+        progress: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
     ) -> anyhow::Result<()> {
         let settings = self.settings_snapshot();
-        let size = std::fs::metadata(local)?.len();
+        let size = crate::util::metadata_async(local).await?.len();
         let quota = self.mega.status().await;
         if quota.storage_total > 0 && quota.storage_used + size * 2 > quota.storage_total {
             return Err(anyhow!("MEGA storage is full. Free up space or upgrade your plan; uploads will retry automatically."));
         }
-        version::create_snapshot(&self.db, &self.mega, &settings, folder, file, local, reason, known_hash).await
-    }
-
-    fn is_session_error(message: &str) -> bool {
-        let l = message.to_lowercase();
-        l.contains("session") || l.contains("not logged") || l.contains("-15")
+        version::create_snapshot(&self.db, &self.mega, &settings, folder, file, local, reason, known_hash, progress).await
     }
 
     fn backoff(failures: i64) -> chrono::Duration {
@@ -615,6 +996,19 @@ impl SyncEngine {
         self.emit_status().await;
     }
 
+    /// Clears sign-in related runtime state after an explicit logout, so the next account does
+    /// not inherit the previous session's "expired" banner, errors or retry counters.
+    pub async fn notify_signed_out(&self) {
+        {
+            let mut runtime = self.runtime.lock().await;
+            runtime.session_expired = false;
+            runtime.session_handling = false;
+            runtime.last_error = None;
+        }
+        self.fail_counts.lock().await.clear();
+        self.emit_status().await;
+    }
+
     async fn initial_scan_all(&self) -> anyhow::Result<()> {
         let folders = self.db.list_folders()?;
         for folder in folders {
@@ -650,12 +1044,16 @@ impl SyncEngine {
                     if is_excluded(&rel, &settings) {
                         continue;
                     }
-                    let meta = std::fs::metadata(path)?;
+                    // A file can vanish or be locked between listing and reading; skip it and
+                    // let the next pass pick it up instead of failing the whole scan.
+                    let Ok(meta) = crate::util::metadata(path) else { continue };
+                    let Ok(modified) = meta.modified() else { continue };
+                    let Ok(hash) = sha256_file(path) else { continue };
                     out.push(ScannedFile {
                         rel,
                         size: meta.len() as i64,
-                        modified: DateTime::<Utc>::from(meta.modified()?).to_rfc3339(),
-                        hash: sha256_file(path)?,
+                        modified: DateTime::<Utc>::from(modified).to_rfc3339(),
+                        hash,
                     });
                 }
                 Ok(out)
@@ -665,13 +1063,72 @@ impl SyncEngine {
         .context("Scan task failed")??;
 
         let known = self.db.list_folder_files(folder.id)?;
+        // Index the known rows by lower-cased path: the previous linear search per scanned file
+        // made scanning a folder quadratic (a 50k-file folder meant ~2.5 billion comparisons).
+        let mut known_by_rel: HashMap<String, FileRow> = known
+            .iter()
+            .map(|row| (row.rel_path.to_lowercase(), row.clone()))
+            .collect();
+
+        // Renames made while the app was closed: pair a new path with a row whose old path is
+        // gone and whose content (size + hash) is identical, and move that row instead of
+        // uploading a second copy and treating the old one as deleted.
+        let scanned_keys: HashSet<String> = scanned.iter().map(|s| s.rel.to_lowercase()).collect();
+        let is_gone = |row: &FileRow| {
+            row.state != "DeletedLocal"
+                && row.state != "Ignored"
+                && !scanned_keys.contains(&row.rel_path.to_lowercase())
+                && !crate::util::safe_join(&root, &row.rel_path)
+                    .map(|p| p.exists())
+                    .unwrap_or(false)
+        };
+        let mut missing_candidates: Vec<FileRow> =
+            known_by_rel.values().filter(|r| is_gone(r)).cloned().collect();
+        let unknown_new: Vec<(String, i64, String)> = scanned
+            .iter()
+            .filter(|s| !known_by_rel.contains_key(&s.rel.to_lowercase()))
+            .map(|s| (s.rel.clone(), s.size, s.hash.clone()))
+            .collect();
+        for (new_rel, size, hash) in unknown_new {
+            if let Some(pos) = missing_candidates.iter().position(|r| {
+                r.size == size
+                    && r.last_hash
+                        .as_deref()
+                        .map(|h| h.eq_ignore_ascii_case(&hash))
+                        .unwrap_or(false)
+            }) {
+                let mut row = missing_candidates.remove(pos);
+                // Only a row that has been snapshotted before is worth carrying over; a never
+                // uploaded file would be uploaded either way.
+                if row.last_snapshot_hash.is_some() && self.db.rename_file_path(row.id, &new_rel).is_ok() {
+                    known_by_rel.remove(&row.rel_path.to_lowercase());
+                    row.rel_path = new_rel.clone();
+                    known_by_rel.insert(new_rel.to_lowercase(), row);
+                    let _ = self.db.add_activity(
+                        "info",
+                        &format!("Rename or move detected: {}", new_rel),
+                        Some(&new_rel),
+                    );
+                }
+            }
+        }
+
+        let max_upload_bytes: i64 = settings.max_upload_size_mb as i64 * 1024 * 1024;
         let mut seen: HashSet<String> = HashSet::new();
         let mut snapshots: Vec<(FileRow, String)> = Vec::new();
         let mut updates: Vec<FileRow> = Vec::new();
         for item in scanned {
             seen.insert(item.rel.to_lowercase());
-            let mut file = match known.iter().find(|f| f.rel_path.eq_ignore_ascii_case(&item.rel)) {
-                Some(file) => file.clone(),
+            let mut file = match known_by_rel.get(&item.rel.to_lowercase()) {
+                Some(file) => {
+                    let mut file = file.clone();
+                    // Same file with different letter case (`Notes.txt` -> `notes.txt`).
+                    if file.id != 0 && file.rel_path != item.rel {
+                        self.db.rename_file_path(file.id, &item.rel)?;
+                        file.rel_path = item.rel.clone();
+                    }
+                    file
+                }
                 None => FileRow {
                     id: 0,
                     folder_id: folder.id,
@@ -690,11 +1147,16 @@ impl SyncEngine {
                     version_count: 0,
                 },
             };
-            let needs_snapshot = file.last_snapshot_hash.is_none()
-                || file.pending_snapshot
-                || file.state == "DeletedLocal"
-                || file.last_hash.as_deref() != Some(item.hash.as_str())
-                || file.size != item.size;
+            // Files over the "max upload size" setting are never uploaded; they are marked so
+            // they are skipped quietly on every later scan (and picked up automatically if the
+            // limit is raised).
+            let too_large = max_upload_bytes > 0 && item.size > max_upload_bytes;
+            let needs_snapshot = !too_large
+                && (file.last_snapshot_hash.is_none()
+                    || file.pending_snapshot
+                    || file.state == "DeletedLocal"
+                    || file.last_hash.as_deref() != Some(item.hash.as_str())
+                    || file.size != item.size);
             let reason = if file.last_snapshot_hash.is_none() || file.state == "DeletedLocal" {
                 SnapshotReason::Initial
             } else {
@@ -705,7 +1167,17 @@ impl SyncEngine {
             file.last_write_utc = Some(item.modified);
             file.deleted_local_utc = None;
             file.updated_utc = Some(now_iso());
-            if needs_snapshot {
+            if too_large {
+                if file.state != "TooLarge" {
+                    let _ = self.db.add_activity(
+                        "info",
+                        &format!("Not uploaded: larger than the {} MB limit set in Settings", settings.max_upload_size_mb),
+                        Some(&item.rel),
+                    );
+                }
+                file.state = "TooLarge".to_string();
+                file.pending_snapshot = false;
+            } else if needs_snapshot {
                 file.state = "Pending".to_string();
                 file.pending_snapshot = true;
             } else {
@@ -719,8 +1191,8 @@ impl SyncEngine {
         }
         self.db.upsert_files_batch(&updates)?;
 
-        let live: Vec<&FileRow> = known
-            .iter()
+        let live: Vec<&FileRow> = known_by_rel
+            .values()
             .filter(|f| f.state != "DeletedLocal" && f.state != "Ignored")
             .collect();
         let missing: Vec<&FileRow> = live
@@ -772,8 +1244,36 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Returns `(imported_for, signed_in_as)` when this vault was imported from a different MEGA
+    /// account than the one currently signed in. Uploads are blocked in that state so a vault is
+    /// never uploaded into the wrong cloud drive.
+    async fn import_account_mismatch(&self) -> Option<(String, String)> {
+        let expected = self.db.get_kv("import_email").ok().flatten()?;
+        let expected = expected.trim().to_string();
+        if expected.is_empty() {
+            return None;
+        }
+        let current = self.mega.status().await.email?;
+        if expected.eq_ignore_ascii_case(current.trim()) {
+            None
+        } else {
+            Some((expected, current))
+        }
+    }
+
     async fn process_pending_due(&self, force: bool) -> anyhow::Result<()> {
         if self.is_paused() && !force {
+            return Ok(());
+        }
+        if let Some((expected, current)) = self.import_account_mismatch().await {
+            let msg = format!(
+                "Uploads blocked: this vault was imported from {}, but you are signed in as {}. Sign in as {} to resume.",
+                expected, current, expected
+            );
+            let mut runtime = self.runtime.lock().await;
+            if runtime.last_error.as_deref() != Some(msg.as_str()) {
+                runtime.last_error = Some(msg);
+            }
             return Ok(());
         }
         let settings = self.settings_snapshot();
@@ -927,6 +1427,16 @@ impl SyncEngine {
     }
 
     pub async fn add_folder(&self, path: &str) -> anyhow::Result<Value> {
+        self.add_folder_with_remote(path, None).await
+    }
+
+    /// Adds a backup folder. `remote_root` optionally overrides the global remote root so this
+    /// folder is stored under its own MEGA destination.
+    pub async fn add_folder_with_remote(
+        &self,
+        path: &str,
+        remote_root: Option<&str>,
+    ) -> anyhow::Result<Value> {
         let full = crate::util::strip_verbatim(
             &std::fs::canonicalize(path)
                 .unwrap_or_else(|_| PathBuf::from(path))
@@ -935,12 +1445,86 @@ impl SyncEngine {
         if !Path::new(&full).is_dir() {
             return Err(anyhow!("Folder does not exist"));
         }
-        let root = self.settings_snapshot().remote_root;
+        if is_self_path(Path::new(&full)) {
+            return Err(anyhow!("The app's own data folder cannot be backed up"));
+        }
+        // Refuse overlapping backups: a watched folder inside (or containing) another watched
+        // folder would upload the same file twice under two different remote paths.
+        let new_lower = full.trim_end_matches(['\\', '/']).to_lowercase();
+        for existing in self.db.list_folders()? {
+            let old_lower = existing.local_path.trim_end_matches(['\\', '/']).to_lowercase();
+            let nested = new_lower.starts_with(&format!("{}\\", old_lower))
+                || new_lower.starts_with(&format!("{}/", old_lower))
+                || old_lower.starts_with(&format!("{}\\", new_lower))
+                || old_lower.starts_with(&format!("{}/", new_lower));
+            if nested {
+                return Err(anyhow!(
+                    "This folder overlaps with the backup folder \"{}\". Remove one of them first.",
+                    existing.local_path
+                ));
+            }
+        }
+        let root = match remote_root.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(custom) => crate::util::normalize_remote_root(custom)?,
+            None => self.settings_snapshot().remote_root,
+        };
         let id = self.db.add_folder(&full, &root)?;
         self.db.add_activity("info", "Backup folder added", Some(&full))?;
         self.ensure_watchers().await;
         if let Some(folder) = self.db.get_folder(id)? {
             let engine = self.clone();
+            tokio::spawn(async move {
+                let _ = engine.initial_scan(&folder).await;
+            });
+        }
+        Ok(self.status(false).await)
+    }
+
+    /// Changes the MEGA destination of one backup folder. Existing files in MEGA stay where they
+    /// are; new versions and files are uploaded under the new path, and versions restored from
+    /// history keep using the paths recorded when they were uploaded.
+    pub async fn set_folder_remote_root(&self, id: i64, remote_root: &str) -> anyhow::Result<Value> {
+        let root = crate::util::normalize_remote_root(remote_root)?;
+        let folders = self.db.list_folders()?;
+        let target = folders
+            .iter()
+            .find(|f| f.id == id)
+            .context("Folder not found")?;
+        for other in folders.iter().filter(|f| f.id != id) {
+            if crate::util::remote_roots_overlap(&root, &other.remote_root) {
+                anyhow::bail!(
+                    "That MEGA folder overlaps with the destination of \"{}\" ({}). Choose a separate folder.",
+                    other.local_path,
+                    other.remote_root
+                );
+            }
+        }
+        self.db.set_folder_remote_root(id, &root)?;
+        self.db.add_activity(
+            "info",
+            &format!("MEGA destination changed to {}", root),
+            Some(&target.local_path),
+        )?;
+        Ok(self.status(false).await)
+    }
+
+    /// Turns selective sync on or off for one folder. A disabled folder keeps its files and
+    /// history in the database but is not watched, scanned or uploaded until enabled again.
+    pub async fn set_folder_enabled(&self, id: i64, enabled: bool) -> anyhow::Result<Value> {
+        let folder = self.db.get_folder(id)?.context("Folder not found")?;
+        self.db.set_folder_enabled(id, enabled)?;
+        if !enabled {
+            self.watchers.lock().await.remove(&id);
+        }
+        self.db.add_activity(
+            "info",
+            if enabled { "Backup folder enabled" } else { "Backup folder paused" },
+            Some(&folder.local_path),
+        )?;
+        self.ensure_watchers().await;
+        if enabled {
+            let engine = self.clone();
+            let folder = folder.clone();
             tokio::spawn(async move {
                 let _ = engine.initial_scan(&folder).await;
             });
@@ -1185,10 +1769,41 @@ impl Clone for SyncEngine {
             events_tx: self.events_tx.clone(),
             events_rx: Mutex::new(None),
             debounce: self.debounce.clone(),
+            rescan_due: self.rescan_due.clone(),
             in_flight: self.in_flight.clone(),
             fail_counts: self.fail_counts.clone(),
             started: self.started.clone(),
             app: self.app.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_to_matches_case_insensitively_and_keeps_casing() {
+        let root = Path::new("C:\\Users\\Ann\\Docs");
+        assert_eq!(SyncEngine::relative_to(root, Path::new("c:\\users\\ann\\docs\\Sub\\File.TXT")).as_deref(), Some("Sub/File.TXT"));
+        assert_eq!(SyncEngine::relative_to(root, Path::new("C:/Users/Ann/Docs/a.txt")).as_deref(), Some("a.txt"));
+    }
+
+    #[test]
+    fn relative_to_rejects_sibling_folders_and_outsiders() {
+        let root = Path::new("C:\\Docs");
+        assert_eq!(SyncEngine::relative_to(root, Path::new("C:\\Docs2\\a.txt")), None);
+        assert_eq!(SyncEngine::relative_to(root, Path::new("C:\\Other\\a.txt")), None);
+        assert_eq!(SyncEngine::relative_to(root, Path::new("C:\\Docs")), None);
+    }
+
+    #[test]
+    fn relative_to_handles_non_ascii_roots() {
+        // "İ" lowercases to two code points, which used to shift the slice offset.
+        let root = Path::new("C:\\İstanbul\\Docs");
+        assert_eq!(
+            SyncEngine::relative_to(root, Path::new("C:\\İstanbul\\Docs\\notlar\\ödev.txt")).as_deref(),
+            Some("notlar/ödev.txt")
+        );
     }
 }

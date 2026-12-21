@@ -140,7 +140,32 @@ pub async fn app_add_folder(value: Value, state: State<'_, AppState>) -> Result<
     if path.is_empty() {
         return Err("Choose a folder first.".into());
     }
-    state.engine.add_folder(&path).await.map_err(err)
+    let remote_root = string_field(&value, "remoteRoot");
+    state
+        .engine
+        .add_folder_with_remote(&path, remote_root.as_deref())
+        .await
+        .map_err(err)
+}
+
+/// Sets a per-folder MEGA destination (`remoteRoot`) for selective placement.
+#[tauri::command]
+pub async fn app_set_folder_remote(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
+    let id = i64_field(&value, "id").context("A folder id is required").map_err(err)?;
+    let root = string_field(&value, "remoteRoot").unwrap_or_default();
+    state.engine.set_folder_remote_root(id, &root).await.map_err(err)
+}
+
+/// Turns selective sync on or off for one watched folder.
+#[tauri::command]
+pub async fn app_set_folder_enabled(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    let id = i64_field(&value, "id").context("A folder id is required").map_err(err)?;
+    let enabled = field(&value, "enabled")
+        .and_then(|v| v.as_bool())
+        .context("enabled must be true or false")
+        .map_err(err)?;
+    state.engine.set_folder_enabled(id, enabled).await.map_err(err)
 }
 
 #[tauri::command]
@@ -462,6 +487,10 @@ pub async fn app_save_settings(value: Value, state: State<'_, AppState>) -> Resu
     settings::save_settings(&settings).map_err(err)?;
     settings::save_to_db(&state.db, &settings).map_err(err)?;
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+    state.engine.update_concurrency(settings.max_concurrent_uploads).await;
+    // Speed limits apply immediately, including to uploads already in progress.
+    state.mega.set_upload_limit_kbps(settings.upload_speed_limit_kbps);
+    state.mega.set_download_limit_kbps(settings.download_speed_limit_kbps);
     if was_paused != settings.paused {
         state.engine.set_paused(settings.paused).await.map_err(err)?;
     }
@@ -529,6 +558,10 @@ pub async fn app_open_url(value: Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// Prefix of the error returned to the UI when MEGA wants a two-factor code: the rest of the
+/// string is the message to show, and the UI reveals the verification-code field.
+pub const MFA_REQUIRED_PREFIX: &str = "MFA_REQUIRED:";
+
 #[tauri::command]
 pub async fn app_login(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
     let email = string_field(&value, "email").context("Email is required").map_err(err)?;
@@ -536,13 +569,87 @@ pub async fn app_login(value: Value, state: State<'_, AppState>) -> Result<Value
         .and_then(|v| v.as_str().map(str::to_string))
         .context("Password is required")
         .map_err(err)?;
+    let code = string_field(&value, "code").filter(|c| !c.is_empty());
     if email.is_empty() || password.is_empty() {
         return Err("Enter your email and password.".into());
     }
-    state.mega.login(&email, &password).await.map_err(err)?;
+    if let Some(code) = code.as_deref() {
+        if !(6..=24).contains(&code.len()) || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(if code.chars().all(|c| c.is_ascii_digit()) {
+                "Enter the 6-digit code from your authenticator app.".into()
+            } else {
+                "Enter the 6-digit code from your authenticator app (or a recovery code).".into()
+            });
+        }
+    }
+    if let Err(e) = state.mega.login(&email, &password, code.as_deref()).await {
+        if crate::mega::is_mfa_required(&e) {
+            let message = if code.is_some() {
+                "That code was not accepted. Codes change every 30 seconds; check your authenticator app and try again."
+            } else {
+                "This account has two-factor authentication enabled. Enter the 6-digit code from your authenticator app (or a recovery code)."
+            };
+            return Err(format!("{}{}", MFA_REQUIRED_PREFIX, message));
+        }
+        return Err(err(e));
+    }
     state.engine.notify_signed_in().await;
     state.db.add_activity("info", "Signed in to MEGA", None).map_err(err)?;
+    note_account_switch(&state).await?;
     Ok(state.engine.status(false).await)
+}
+
+/// Remembers which MEGA account this vault's backups belong to and warns when a different account
+/// signs in, because its uploads would land in a different cloud drive than the recorded history.
+async fn note_account_switch(state: &AppState) -> Result<(), String> {
+    let email = state.mega.status().await.email;
+    let Some(email) = email else { return Ok(()) };
+    // An imported vault records which account its backups belong to. Once that account signs in,
+    // the block on uploads is lifted.
+    if let Ok(Some(expected)) = state.db.get_kv("import_email") {
+        if !expected.trim().is_empty() {
+            if expected.trim().eq_ignore_ascii_case(&email) {
+                let _ = state.db.set_kv("import_email", "");
+                let _ = state
+                    .db
+                    .add_activity("info", "Signed in to the account this vault was imported from; uploads are enabled", None);
+            } else {
+                let _ = state.db.add_activity(
+                    "warn",
+                    &format!(
+                        "This vault was imported from the {} account, but you signed in as {}. Uploads stay blocked until {} signs in.",
+                        expected.trim(),
+                        email,
+                        expected.trim()
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+    let previous = state.db.get_kv("backup_account_email").map_err(err)?;
+    if let Some(prev) = previous {
+        let has_folders = state
+            .db
+            .list_folders()
+            .map(|f| !f.is_empty())
+            .unwrap_or(false);
+        if !prev.eq_ignore_ascii_case(&email) && has_folders {
+            state
+                .db
+                .add_activity(
+                    "warn",
+                    &format!(
+                        "Signed in as {}, but this vault's backups belong to {}. New snapshots go to the {} cloud drive; sign in with {} to keep the existing history in one place.",
+                        email, prev, email, prev
+                    ),
+                    None,
+                )
+                .map_err(err)?;
+        }
+    }
+    state.db.set_kv("backup_account_email", &email).map_err(err)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -558,6 +665,7 @@ pub async fn app_login_session(value: Value, state: State<'_, AppState>) -> Resu
     state.mega.login_session(session.trim(), email.as_deref()).await.map_err(err)?;
     state.engine.notify_signed_in().await;
     state.db.add_activity("info", "Signed in to MEGA with a session", None).map_err(err)?;
+    note_account_switch(&state).await?;
     Ok(state.engine.status(false).await)
 }
 
@@ -568,8 +676,9 @@ pub async fn app_logout(state: State<'_, AppState>) -> Result<Value, String> {
         .transfers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clear();
+        .clear_finished();
     state.db.add_activity("info", "Signed out of MEGA", None).map_err(err)?;
+    state.engine.notify_signed_out().await;
     Ok(state.engine.status(false).await)
 }
 
@@ -578,9 +687,38 @@ pub async fn app_get_log_path() -> Result<Value, String> {
     Ok(json!(logger::log_path().to_string_lossy()))
 }
 
+/// `open::that` hands its argument to the Windows shell, which also understands URLs, `*.exe`
+/// names and `file://` links. Only ever open an existing local folder that belongs to the app or
+/// to a backed-up folder, so a malformed or injected path cannot launch something else.
+fn under_root(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let child = norm(path);
+    let parent = norm(root);
+    !parent.is_empty() && (child == parent || child.starts_with(&format!("{}\\", parent)))
+}
+
 #[tauri::command]
-pub async fn app_open_path(value: Value) -> Result<Value, String> {
-    let path = string_field(&value, "path").context("A path is required").map_err(err)?;
+pub async fn app_open_path(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    let raw = string_field(&value, "path").context("A path is required").map_err(err)?;
+    if raw.contains("://") {
+        return Err("Only local folders can be opened.".into());
+    }
+    let path = PathBuf::from(&raw);
+    if !path.is_absolute() || !path.exists() {
+        return Err("That folder no longer exists.".into());
+    }
+    let mut allowed = under_root(&path, &settings::app_data_dir());
+    if !allowed {
+        for folder in state.db.list_folders().unwrap_or_default() {
+            if under_root(&path, Path::new(&folder.local_path)) {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if !allowed {
+        return Err("MegaSyncUnlocked can only open its own folders and backup folders.".into());
+    }
     open::that(&path).map_err(|e| e.to_string())?;
     Ok(Value::Null)
 }
@@ -604,6 +742,7 @@ pub async fn app_bin(state: State<'_, AppState>) -> Result<Value, String> {
 #[tauri::command]
 pub async fn app_bin_days(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
     let days = u32_field(&value, "days").context("Days are required").map_err(err)?;
+    let days = util::clamp(days, 0, 3650);
     {
         let mut settings = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         settings.recycle_days = days;
@@ -688,6 +827,25 @@ pub async fn app_open_transfers(app: AppHandle, state: State<'_, AppState>) -> R
     show_main(&app, Some(page), None).map_err(err)?;
     state.engine.emit_status().await;
     Ok(Value::Null)
+}
+
+/// Stops a queued or running upload. The file stays pending and is retried later, or right away
+/// through `app_retry_transfer`.
+#[tauri::command]
+pub async fn app_cancel_transfer(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    let id = i64_field(&value, "id").context("A transfer id is required").map_err(err)?;
+    if !state.engine.cancel_transfer(id).await {
+        return Err("That transfer already finished.".into());
+    }
+    Ok(Value::Null)
+}
+
+/// Retries a failed or cancelled upload immediately instead of waiting for the backoff timer.
+#[tauri::command]
+pub async fn app_retry_transfer(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
+    let id = i64_field(&value, "id").context("A transfer id is required").map_err(err)?;
+    state.engine.retry_transfer(id).await.map_err(err)
 }
 
 #[tauri::command]

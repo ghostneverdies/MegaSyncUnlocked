@@ -1,4 +1,12 @@
-﻿:root {
+﻿@font-face {
+  font-family: "Inter";
+  src: url("fonts/InterVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
   --bg: #151616;
   /* content area */
   --side: #222324;
@@ -38,13 +46,21 @@ body {
   height: 100%;
 }
 
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font: 13px/1.45 "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 button,
@@ -2574,6 +2590,23 @@ img {
   color: var(--err);
 }
 
+.tx-row.queued .tx-meta,
+.tx-row.cancelled .tx-meta {
+  color: var(--muted);
+}
+
+.tx-row.queued .tx-state,
+.tx-row.cancelled .tx-state {
+  color: var(--muted);
+}
+
+.tx-act {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
 .tx-bar {
   margin-top: 7px;
   height: 4px;
@@ -2611,6 +2644,17 @@ img {
 
 .tx-row.failed .tx-state {
   color: var(--err);
+}
+
+.btn.subtle.tx-act {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--muted);
+}
+
+.btn.subtle.tx-act:hover {
+  color: var(--text, #fff);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 @keyframes tx-spin {

@@ -99,6 +99,8 @@ fn main() {
             commands::app_pick_folder,
             commands::app_add_folder,
             commands::app_remove_folder,
+            commands::app_set_folder_remote,
+            commands::app_set_folder_enabled,
             commands::app_pause,
             commands::app_resume,
             commands::app_scan_now,
@@ -137,6 +139,8 @@ fn main() {
             commands::app_log,
             commands::app_open_main,
             commands::app_open_transfers,
+            commands::app_cancel_transfer,
+            commands::app_retry_transfer,
             commands::app_add_backup,
             commands::app_quit,
         ])

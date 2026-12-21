@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Duration, Utc};
@@ -36,12 +37,13 @@ pub async fn create_snapshot(
     local_path: &Path,
     reason: SnapshotReason,
     known_hash: Option<&str>,
+    progress: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
 ) -> anyhow::Result<()> {
     let hash = match known_hash {
         Some(h) if !h.is_empty() => h.to_string(),
         _ => sha256_file(local_path)?,
     };
-    let meta = std::fs::metadata(local_path)?;
+    let meta = crate::util::metadata(local_path)?;
     let size = meta.len() as i64;
     let modified = DateTime::<Utc>::from(meta.modified()?);
     let now = Utc::now();
@@ -57,10 +59,11 @@ pub async fn create_snapshot(
             .all(|v| !v.created_utc.starts_with(&today));
     }
 
-    mega.upload_file(&history_dir, &name, local_path, modified).await?;
+    mega.upload_file(&history_dir, &name, local_path, modified, progress).await?;
 
-    let after = std::fs::metadata(local_path)?;
+    let after = crate::util::metadata(local_path)?;
     if after.len() != size as u64 || DateTime::<Utc>::from(after.modified()?) != modified {
+        // The copy that reached MEGA may be half-written: remove it so it cannot be restored by mistake.
         let _ = mega.delete_file(&format!("{}/{}", history_dir.trim_end_matches('/'), name)).await;
         return Err(anyhow!("File changed during upload"));
     }
@@ -113,7 +116,7 @@ pub async fn restore_version(
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    mega.download_file(&version.remote_path, destination).await?;
+    mega.download_file(&version.remote_path, destination, Some(&version.hash)).await?;
     db.add_activity("info", "Version restored", Some(&version.rel_path))?;
     Ok(())
 }
@@ -131,7 +134,7 @@ pub async fn restore_deleted(db: &Db, mega: &MegaClient, file_id: i64) -> anyhow
     let version = db
         .latest_version(file_id)?
         .context("No version is available to restore")?;
-    mega.download_file(&version.remote_path, &local).await?;
+    mega.download_file(&version.remote_path, &local, Some(&version.hash)).await?;
     let mut updated = file;
     updated.state = "Synced".to_string();
     updated.pending_snapshot = false;
@@ -155,11 +158,34 @@ pub async fn purge(db: &Db, mega: &MegaClient, file_id: i64) -> anyhow::Result<(
     if local.exists() {
         return Err(anyhow!("The file exists locally; refresh the recycle bin"));
     }
+    let mut failed = 0usize;
+    let mut last_error = String::new();
     for version in db.all_versions(file_id)? {
-        let _ = mega.delete_file(&version.remote_path).await;
+        match mega.delete_file(&version.remote_path).await {
+            Ok(_) => {
+                // Deleted now, or already gone from MEGA: drop the row so it is not retried.
+                let _ = db.delete_version(version.id);
+            }
+            Err(e) => {
+                failed += 1;
+                last_error = e.to_string();
+                crate::logger::log("warn", &format!("Could not purge version from MEGA: {}", e), Some(&version.remote_path));
+            }
+        }
     }
     if let Some(current) = file.remote_current_node_id.as_deref() {
-        let _ = mega.delete_file(current).await;
+        if let Err(e) = mega.delete_file(current).await {
+            failed += 1;
+            last_error = e.to_string();
+        }
+    }
+    if failed > 0 {
+        // Keep the file row so the purge can be retried; nothing is lost from the recycle bin yet.
+        return Err(anyhow!(
+            "{} file(s) could not be removed from MEGA, so the item was kept in the recycle bin: {}",
+            failed,
+            last_error
+        ));
     }
     db.delete_file_row(file_id)?;
     db.add_activity("warn", "Deleted file purged", Some(&file.rel_path))?;
@@ -217,8 +243,8 @@ pub async fn rewind_folder(
             errors += 1;
             continue;
         };
-        match mega.download_file(&version.remote_path, &dest).await {
-            Ok(()) => restored += 1,
+        match mega.download_file(&version.remote_path, &dest, Some(&version.hash)).await {
+            Ok(_) => restored += 1,
             Err(e) => {
                 errors += 1;
                 crate::logger::log("warn", &format!("Rewind download failed: {}", e), Some(&file.rel_path));
@@ -268,9 +294,18 @@ pub async fn prune(db: &Db, mega: &MegaClient, file: &FileRow, settings: &AppSet
         if keep.contains(&version.id) {
             continue;
         }
-        let _ = mega.delete_file(&version.remote_path).await;
-        if let Err(e) = db.delete_version(version.id) {
-            crate::logger::log("warn", &format!("Could not delete version row: {}", e), None);
+        // Only forget a version once MEGA confirms it is gone (or it was already missing); a
+        // transient network failure leaves the row in place for the next prune pass instead of
+        // silently orphaning the file on MEGA forever.
+        match mega.delete_file(&version.remote_path).await {
+            Ok(_) => {
+                if let Err(e) = db.delete_version(version.id) {
+                    crate::logger::log("warn", &format!("Could not delete version row: {}", e), None);
+                }
+            }
+            Err(e) => {
+                crate::logger::log("warn", &format!("Could not prune old version on MEGA: {}", e), Some(&version.remote_path));
+            }
         }
     }
     Ok(())

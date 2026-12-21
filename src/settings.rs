@@ -4,6 +4,10 @@ use std::path::PathBuf;
 pub const APP_NAME: &str = "MegaSyncUnlocked";
 pub const REMOTE_ROOT: &str = "/Apps/MegaSyncUnlocked";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -20,6 +24,27 @@ pub struct AppSettings {
     pub exclude_patterns: Vec<String>,
     pub recycle_days: u32,
     pub backup_exe_dll: bool,
+    /// When true, automatic uploads and scans only run between `schedule_start_hour` and
+    /// `schedule_end_hour` (local time, 24-hour clock). Manual actions always run.
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    #[serde(default)]
+    pub schedule_start_hour: u32,
+    #[serde(default)]
+    pub schedule_end_hour: u32,
+    /// Upload speed limit shared by all uploads, in KB/s. 0 = unlimited.
+    #[serde(default)]
+    pub upload_speed_limit_kbps: u32,
+    /// Download speed limit for restores and version downloads, in KB/s. 0 = unlimited.
+    #[serde(default)]
+    pub download_speed_limit_kbps: u32,
+    /// Files larger than this many MB are not uploaded. 0 = no limit.
+    #[serde(default)]
+    pub max_upload_size_mb: u32,
+    /// When false, a failed upload stays failed until Retry is pressed instead of retrying with
+    /// backoff on its own.
+    #[serde(default = "default_true")]
+    pub auto_retry_uploads: bool,
     #[serde(default)]
     pub last_update_check_utc: Option<String>,
     #[serde(default)]
@@ -58,6 +83,13 @@ impl Default for AppSettings {
             ],
             recycle_days: 7,
             backup_exe_dll: true,
+            schedule_enabled: false,
+            schedule_start_hour: 0,
+            schedule_end_hour: 0,
+            upload_speed_limit_kbps: 0,
+            download_speed_limit_kbps: 0,
+            max_upload_size_mb: 0,
+            auto_retry_uploads: true,
             last_update_check_utc: None,
             update_version: None,
             update_release_url: None,
@@ -116,12 +148,44 @@ pub fn clamp_settings(mut s: AppSettings) -> AppSettings {
     s.recent_versions_per_day = crate::util::clamp(s.recent_versions_per_day, 1, 500);
     s.daily_retention_days = crate::util::clamp(s.daily_retention_days, 1, 3650);
     s.max_concurrent_uploads = crate::util::clamp(s.max_concurrent_uploads, 1, 16);
+    // 0 means "keep forever"; anything above ten years is treated as the same.
+    s.recycle_days = crate::util::clamp(s.recycle_days, 0, 3650);
+    s.schedule_start_hour = s.schedule_start_hour.min(23);
+    s.schedule_end_hour = s.schedule_end_hour.min(23);
+    // Up to 1 GB/s in either direction; 0 means unlimited.
+    s.upload_speed_limit_kbps = crate::util::clamp(s.upload_speed_limit_kbps, 0, 1_048_576);
+    s.download_speed_limit_kbps = crate::util::clamp(s.download_speed_limit_kbps, 0, 1_048_576);
+    // Up to 1 TB per file; 0 means no limit.
+    s.max_upload_size_mb = crate::util::clamp(s.max_upload_size_mb, 0, 1_048_576);
     s.remote_root = if s.remote_root.trim().is_empty() {
         REMOTE_ROOT.to_string()
     } else {
         format!("/{}", s.remote_root.trim().trim_matches('/'))
     };
     s
+}
+
+/// True when automatic backups are allowed at this local hour (0–23). With the schedule off, or
+/// when start equals end, backups are allowed around the clock. A window such as 22 → 6 wraps
+/// past midnight.
+pub fn within_active_hours(s: &AppSettings, local_hour: u32) -> bool {
+    if !s.schedule_enabled || s.schedule_start_hour == s.schedule_end_hour {
+        return true;
+    }
+    let h = local_hour % 24;
+    let start = s.schedule_start_hour.min(23);
+    let end = s.schedule_end_hour.min(23);
+    if start < end {
+        h >= start && h < end
+    } else {
+        h >= start || h < end
+    }
+}
+
+/// The current local hour (0–23), used to evaluate the active-hours schedule.
+pub fn local_hour_now() -> u32 {
+    use chrono::Timelike;
+    chrono::Local::now().hour()
 }
 
 pub fn save_settings(s: &AppSettings) -> anyhow::Result<()> {
@@ -248,5 +312,63 @@ fn migrate_tree(from: &std::path::Path, to: &std::path::Path, skip_webview: bool
         } else if !dst.exists() {
             let _ = std::fs::copy(&src, &dst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_schedule(start: u32, end: u32) -> AppSettings {
+        AppSettings {
+            schedule_enabled: true,
+            schedule_start_hour: start,
+            schedule_end_hour: end,
+            ..AppSettings::default()
+        }
+    }
+
+    #[test]
+    fn schedule_disabled_or_all_day_allows_every_hour() {
+        let off = AppSettings::default();
+        for h in 0..24 {
+            assert!(within_active_hours(&off, h));
+        }
+        let all_day = with_schedule(9, 9);
+        for h in 0..24 {
+            assert!(within_active_hours(&all_day, h));
+        }
+    }
+
+    #[test]
+    fn daytime_window() {
+        let s = with_schedule(8, 18);
+        assert!(!within_active_hours(&s, 7));
+        assert!(within_active_hours(&s, 8));
+        assert!(within_active_hours(&s, 17));
+        assert!(!within_active_hours(&s, 18));
+        assert!(!within_active_hours(&s, 23));
+    }
+
+    #[test]
+    fn overnight_window_wraps_past_midnight() {
+        let s = with_schedule(22, 6);
+        assert!(within_active_hours(&s, 22));
+        assert!(within_active_hours(&s, 23));
+        assert!(within_active_hours(&s, 0));
+        assert!(within_active_hours(&s, 5));
+        assert!(!within_active_hours(&s, 6));
+        assert!(!within_active_hours(&s, 12));
+        assert!(!within_active_hours(&s, 21));
+    }
+
+    #[test]
+    fn clamp_limits_schedule_hours() {
+        let s = clamp_settings(AppSettings {
+            schedule_start_hour: 99,
+            schedule_end_hour: 42,
+            ..AppSettings::default()
+        });
+        assert_eq!((s.schedule_start_hour, s.schedule_end_hour), (23, 23));
     }
 }

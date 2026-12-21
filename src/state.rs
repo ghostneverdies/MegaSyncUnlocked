@@ -33,6 +33,9 @@ impl AppState {
         }
 
         let db = Arc::new(Db::open(&crate::settings::db_path())?);
+        // Notifications and upload history start empty on every launch; a copy of the previous
+        // session's items is kept in the history log inside the app data folder first.
+        crate::logger::archive_and_clear_activity(&db);
         let mut settings = crate::settings::load_settings();
         if let Some(from_db) = crate::settings::load_from_db(&db) {
             settings = from_db;
@@ -45,6 +48,11 @@ impl AppState {
 
         let settings = Arc::new(std::sync::Mutex::new(settings));
         let mega = Arc::new(MegaClient::new());
+        {
+            let s = settings.lock().unwrap_or_else(|e| e.into_inner());
+            mega.set_upload_limit_kbps(s.upload_speed_limit_kbps);
+            mega.set_download_limit_kbps(s.download_speed_limit_kbps);
+        }
         let transfers: SharedTransfers = Arc::new(std::sync::Mutex::new(TransferTracker::new()));
         let engine = Arc::new(SyncEngine::new(db.clone(), mega.clone(), settings.clone(), transfers.clone()));
 

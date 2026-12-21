@@ -189,6 +189,18 @@ pub async fn apply(
         format!("https://github.com/{}/releases/latest", REPO)
     });
 
+    // The release tag comes from the network: keep only harmless characters before using it in a
+    // file name, and include the process id so a stale or planted temp file is never overwritten.
+    let tag: String = state
+        .version
+        .clone()
+        .unwrap_or_else(|| "latest".to_string())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    let tag = if tag.is_empty() { "latest".to_string() } else { tag };
+
     if state.installed {
         let url = state
             .installer_url
@@ -197,8 +209,9 @@ pub async fn apply(
             .context("No installer URL in cached update")?;
         let bytes = download(&url).await?;
         let temp = std::env::temp_dir().join(format!(
-            "MegaSyncUnlocked-Setup-{}.exe",
-            state.version.clone().unwrap_or_else(|| "latest".to_string())
+            "MegaSyncUnlocked-Setup-{}-{}.exe",
+            tag,
+            std::process::id()
         ));
         std::fs::write(&temp, bytes)?;
         let script = write_script("update.ps1", INSTALL_SCRIPT)?;
@@ -218,8 +231,9 @@ pub async fn apply(
             .context("No portable URL in cached update")?;
         let bytes = download(&url).await?;
         let root = std::env::temp_dir().join(format!(
-            "MegaSyncUnlocked-portable-{}",
-            state.version.clone().unwrap_or_else(|| "latest".to_string())
+            "MegaSyncUnlocked-portable-{}-{}",
+            tag,
+            std::process::id()
         ));
         let files = root.join("files");
         let _ = std::fs::remove_dir_all(&root);
