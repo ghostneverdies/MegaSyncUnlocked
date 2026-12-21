@@ -359,7 +359,7 @@ impl MegaClient {
             // A session sign-in does not prove the password of the previously signed-in account,
             // so never keep an old password around for automatic re-authentication.
             credentials.password = None;
-            credentials.email = email.map(str::to_string).or_else(|| credentials.email.clone());
+            credentials.email = email.map(str::to_string);
             credentials.session = Some(session.to_string());
             if let Err(e) = Self::save_credentials(&credentials) {
                 logger::log("warn", &format!("Signed in, but could not save the session for next launch: {}", e), None);
@@ -470,7 +470,7 @@ impl MegaClient {
             }
             Err(e) => {
                 logger::log("warn", &format!("MEGA account lookup failed: {}", e), None);
-                if is_session_mega_error(&e, true) {
+                if is_session_mega_error(&e, false) {
                     *self.expired.lock().await = true;
                     out.session_expired = true;
                 }
@@ -545,20 +545,19 @@ impl MegaClient {
     /// Resolves `path`, creating any missing folders. The whole tree is fetched once; only when a
     /// folder has to be created does the tree get re-read (the next call then sees it) — instead
     /// of fetching the full node list once per path segment.
-    fn ensure_dir<'a>(
-        client: &'a mega::Client,
-        path: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>> {
-        Box::pin(async move {
-            let path = Self::normalize_path(path);
+    async fn ensure_dir(client: &mega::Client, path: &str) -> anyhow::Result<String> {
+        let path = Self::normalize_path(path);
+        if path == "/" {
             let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-            if path == "/" {
-                return nodes
-                    .cloud_drive()
-                    .map(|n| n.handle().to_string())
-                    .context("MEGA cloud drive root is missing");
-            }
-            let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+            return nodes
+                .cloud_drive()
+                .map(|n| n.handle().to_string())
+                .context("MEGA cloud drive root is missing");
+        }
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let max_attempts = segments.len() + 3;
+        for _ in 0..max_attempts {
+            let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
             let mut current = String::new();
             let mut handle = String::new();
             let mut missing_from = None;
@@ -590,19 +589,11 @@ impl MegaClient {
                     .create_folder(parent, segments[i])
                     .await
                     .map_err(map_mega_error)?;
-                let mut target = if current.is_empty() {
-                    format!("/{}", segments[i])
-                } else {
-                    format!("{}/{}", current, segments[i])
-                };
-                for segment in &segments[i + 1..] {
-                    target.push('/');
-                    target.push_str(segment);
-                }
-                return Self::ensure_dir(client, &target).await;
+                continue;
             }
-            Ok(handle)
-        })
+            return Ok(handle);
+        }
+        Err(anyhow!("Could not verify MEGA folder path after creating it: {}", path))
     }
 
     pub async fn ensure_root(&self, path: &str) -> anyhow::Result<()> {
@@ -735,16 +726,30 @@ impl MegaClient {
                 if !actual.eq_ignore_ascii_case(expected) {
                     return Err(anyhow!(
                         "The downloaded file failed its integrity check (expected {}, got {}). Nothing was changed on disk; try again.",
-                        &expected[..expected.len().min(12)],
-                        &actual[..actual.len().min(12)]
+                        crate::util::short_hash(expected, 12),
+                        crate::util::short_hash(&actual, 12)
                     ));
                 }
             }
             let size = tokio::fs::metadata(&tmp_lp).await?.len();
-            // Windows refuses to rename over an existing file, so replace explicitly.
+            // Windows refuses to rename over an existing file; keep a backup so the original
+            // file is restored if replacing it fails.
             if tokio::fs::rename(&tmp_lp, &dst_lp).await.is_err() {
-                let _ = tokio::fs::remove_file(&dst_lp).await;
-                tokio::fs::rename(&tmp_lp, &dst_lp).await?;
+                let bak = PathBuf::from(format!("{}.megasync-bak", dst_lp.to_string_lossy()));
+                let had_dst = dst_lp.exists();
+                if had_dst {
+                    let _ = tokio::fs::remove_file(&bak).await;
+                    tokio::fs::rename(&dst_lp, &bak).await?;
+                }
+                if let Err(e) = tokio::fs::rename(&tmp_lp, &dst_lp).await {
+                    if had_dst {
+                        let _ = tokio::fs::rename(&bak, &dst_lp).await;
+                    }
+                    return Err(e.into());
+                }
+                if had_dst {
+                    let _ = tokio::fs::remove_file(&bak).await;
+                }
             }
             Ok(size)
         }
@@ -788,7 +793,13 @@ impl MegaClient {
         let node = nodes
             .get_node_by_handle(&handle)
             .context("MEGA node is missing")?;
-        let name = new_path.trim_matches('/').rsplit('/').next().unwrap_or("");
+        let old_norm = Self::normalize_path(old_path);
+        let new_norm = Self::normalize_path(new_path);
+        let (old_parent, _) = old_norm.rsplit_once('/').unwrap_or(("", ""));
+        let (new_parent, name) = new_norm.rsplit_once('/').unwrap_or(("", ""));
+        if name.is_empty() || old_parent != new_parent {
+            return Err(anyhow!("MEGA folder rename requires the same parent folder and a non-empty name."));
+        }
         client
             .rename_node(node, name)
             .await

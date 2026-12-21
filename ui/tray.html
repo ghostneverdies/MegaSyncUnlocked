@@ -357,12 +357,14 @@
             await invoke('app.openMain');
           } else if (r && r.error) {
             note(r.error);
+            await new Promise(resolve => setTimeout(resolve, 1800));
           } else {
             note('MegaSyncUnlocked is up to date.');
             await new Promise(resolve => setTimeout(resolve, 1200));
           }
         } catch (e) {
           note((typeof e === 'string' && e) ? e : e && e.message ? e.message : 'Update check failed');
+          await new Promise(resolve => setTimeout(resolve, 1800));
         }
         hide();
       });

@@ -35,11 +35,13 @@
   // Everything in this set touches the signed-in account. The Rust host enforces the same rule;
   // keeping it here too means the UI never even asks while signed out.
   const AUTH_COMMANDS = new Set([
-    'app_pick_folder', 'app_add_folder', 'app_remove_folder', 'app_pause', 'app_resume',
+    'app_pick_folder', 'app_add_folder', 'app_remove_folder', 'app_set_folder_remote',
+    'app_set_folder_enabled', 'app_delete_entry', 'app_pause', 'app_resume',
     'app_scan_now', 'app_scan_folder', 'app_list_entries', 'app_list_files',
-    'app_folder_details', 'app_search_entries', 'app_export_db', 'app_import_db',
+    'app_folder_details', 'app_search_entries', 'app_export_db',
     'app_import_notice', 'app_relocate_folder', 'app_list_versions', 'app_folder_versions',
     'app_restore_version', 'app_restore_file_at', 'app_rewind_to_date', 'app_snapshot_now',
+    'app_cancel_transfer', 'app_retry_transfer',
     'app_bin', 'app_bin_restore', 'app_bin_purge'
   ]);
 
@@ -75,9 +77,10 @@
   };
 
   function resetFilesState() {
+    const view = state.files && state.files.view === 'grid' ? 'grid' : 'list';
     state.files = {
       folderId: null, folder: null, prefix: '', crumbs: [], token: 0, sig: '',
-      back: [], fwd: [], sort: { key: 'name', dir: 1 }, xitems: []
+      back: [], fwd: [], sort: { key: 'name', dir: 1 }, xitems: [], xfoot: null, view
     };
     state.verFolder = null;
     state.verFileId = null;
@@ -1679,7 +1682,12 @@
   }
 
   function readSettingsForm() {
-    const num = (id, fallback) => Number(($('#' + id) || {}).value || fallback);
+    const num = (id, fallback) => {
+      const raw = ($('#' + id) || {}).value;
+      if (raw === '' || raw == null) return fallback;
+      const v = Number(raw);
+      return Number.isFinite(v) ? v : fallback;
+    };
     const checked = (id) => !!($('#' + id) || {}).checked;
     return {
       debounceSeconds: num('setDebounce', 45),
@@ -1809,16 +1817,17 @@
       const finish = (choice) => {
         modal.hidden = true;
         state.unsavedOpen = false;
+        document.removeEventListener('keydown', esc);
         resolve(choice);
       };
       const save = $('#unsavedSave');
       const discard = $('#unsavedDiscard');
       const cancel = $('#unsavedCancel');
+      const esc = (e) => { if (e.key === 'Escape') finish('cancel'); };
       save.onclick = () => finish('save');
       discard.onclick = () => finish('discard');
       cancel.onclick = () => finish('cancel');
       modal.onclick = (e) => { if (e.target === modal) finish('cancel'); };
-      const esc = (e) => { if (e.key === 'Escape') { document.removeEventListener('keydown', esc); finish('cancel'); } };
       document.addEventListener('keydown', esc);
       requestAnimationFrame(() => save.focus());
     });
@@ -1831,11 +1840,13 @@
       const modal = $('#promptModal');
       if (!modal) { resolve(null); return; }
       const input = $('#promptInput');
+      const ok = $('#promptOk');
+      const cancel = $('#promptCancel');
       setText($('#promptTitle'), title || 'Enter a value');
       setText($('#promptText'), text);
       input.value = value;
       input.placeholder = placeholder;
-      $('#promptOk').textContent = okText;
+      ok.textContent = okText;
       modal.hidden = false;
       const finish = (result) => {
         modal.hidden = true;
@@ -2021,6 +2032,8 @@
     const files = state.bin.files.slice();
     const head = $('#binHead');
     if (head) head.hidden = !files.length;
+    const all = $('#binAll');
+    if (all) all.checked = false;
     if (!files.length) {
       list.replaceChildren(emptyState('trash', 'Recycle bin is empty', 'Files deleted from your local folders will show up here.'));
       setText($('#binMsg'), 'No deleted files');
@@ -2049,7 +2062,7 @@
         const row = document.createElement('label');
         row.className = 'xrow brow';
         const nm = nameOf(f);
-        const sub = binDir(f);
+        const sub = sanitize(binDir(f));
         row.innerHTML = `
           <span class="bin-check"><input type="checkbox" value="${f.id}"></span>
           <div class="x-icon">${fileGlyph(nm)}</div>
@@ -2461,7 +2474,6 @@
     document.addEventListener('click', close);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
     window.addEventListener('resize', close);
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
   }
 
 
@@ -2690,7 +2702,6 @@
     setupDropdowns();
     setupDetailsModal();
     setupVersionModal();
-    onEvent('update', applyUpdateState);
     setupAccountPill();
     window.__confirmUnsavedClose = () => { handleCloseRequest(); };
     await refreshStatus();

@@ -92,11 +92,14 @@ pub fn window_minimize(app: AppHandle) -> Result<Value, String> {
 #[tauri::command]
 pub fn window_maximize(app: AppHandle) -> Result<Value, String> {
     let win = window(&app, "main")?;
-    if win.is_maximized().map_err(|e| e.to_string())? {
+    let maximized = if win.is_maximized().map_err(|e| e.to_string())? {
         win.unmaximize().map_err(|e| e.to_string())?;
+        false
     } else {
         win.maximize().map_err(|e| e.to_string())?;
-    }
+        true
+    };
+    let _ = app.emit("window.state", json!({ "maximized": maximized }));
     Ok(Value::Null)
 }
 
@@ -160,6 +163,7 @@ pub async fn app_set_folder_remote(value: Value, state: State<'_, AppState>) -> 
 /// Turns selective sync on or off for one watched folder.
 #[tauri::command]
 pub async fn app_set_folder_enabled(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    require_signin(&state).await?;
     let id = i64_field(&value, "id").context("A folder id is required").map_err(err)?;
     let enabled = field(&value, "enabled")
         .and_then(|v| v.as_bool())
@@ -296,16 +300,41 @@ pub async fn app_export_db(state: State<'_, AppState>) -> Result<Value, String> 
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let _ = std::fs::remove_file(&dest);
-    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    let staged = dest.parent().map(|p| p.join(format!(".export-{}.tmp.db", std::process::id()))).unwrap_or_else(|| tmp.clone());
+    if staged != tmp {
+        std::fs::copy(&tmp, &staged).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let backup = dest.parent().map(|p| p.join(format!(".export-{}.bak.db", std::process::id())));
+    let had_dest = dest.exists();
+    if had_dest {
+        if let Some(ref b) = backup {
+            let _ = std::fs::remove_file(b);
+            std::fs::rename(&dest, b).map_err(|e| {
+                let _ = std::fs::remove_file(&staged);
+                e.to_string()
+            })?;
+        }
+    }
+    if let Err(e) = std::fs::rename(&staged, &dest) {
+        if had_dest {
+            if let Some(ref b) = backup {
+                let _ = std::fs::rename(b, &dest);
+            }
+        }
+        let _ = std::fs::remove_file(&staged);
+        return Err(e.to_string());
+    }
+    if let Some(ref b) = backup {
+        let _ = std::fs::remove_file(b);
+    }
     let (folders, files, versions) = Db::open(&dest).and_then(|d| d.summary()).map_err(err)?;
     db.add_activity("info", "Database exported", Some(&dest.to_string_lossy())).map_err(err)?;
     Ok(json!({"ok": true, "path": dest.to_string_lossy(), "folders": folders, "files": files, "versions": versions}))
 }
 
 #[tauri::command]
-pub async fn app_import_db(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
-    require_signin(&state).await?;
+pub async fn app_import_db(app: AppHandle, _state: State<'_, AppState>) -> Result<Value, String> {
     let source = tokio::task::spawn_blocking(|| {
         rfd::FileDialog::new()
             .set_title("Import backup database")
@@ -481,7 +510,18 @@ pub async fn app_set_settings_dirty(value: Value, state: State<'_, AppState>) ->
 #[tauri::command]
 pub async fn app_save_settings(value: Value, state: State<'_, AppState>) -> Result<Value, String> {
     let raw = field(&value, "settings").context("Settings are required").map_err(err)?;
-    let mut settings: AppSettings = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    let mut merged = {
+        let current = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        serde_json::to_value(current).map_err(|e| e.to_string())?
+    };
+    if let (Some(base), Some(patch)) = (merged.as_object_mut(), raw.as_object()) {
+        for (k, v) in patch {
+            base.insert(k.clone(), v.clone());
+        }
+    } else {
+        merged = raw;
+    }
+    let mut settings: AppSettings = serde_json::from_value(merged).map_err(|e| e.to_string())?;
     settings = settings::clamp_settings(settings);
     let was_paused = state.engine.is_paused();
     settings::save_settings(&settings).map_err(err)?;
@@ -593,9 +633,9 @@ pub async fn app_login(value: Value, state: State<'_, AppState>) -> Result<Value
         }
         return Err(err(e));
     }
+    note_account_switch(&state).await?;
     state.engine.notify_signed_in().await;
     state.db.add_activity("info", "Signed in to MEGA", None).map_err(err)?;
-    note_account_switch(&state).await?;
     Ok(state.engine.status(false).await)
 }
 
@@ -663,9 +703,9 @@ pub async fn app_login_session(value: Value, state: State<'_, AppState>) -> Resu
     }
     let email = string_field(&value, "email");
     state.mega.login_session(session.trim(), email.as_deref()).await.map_err(err)?;
+    note_account_switch(&state).await?;
     state.engine.notify_signed_in().await;
     state.db.add_activity("info", "Signed in to MEGA with a session", None).map_err(err)?;
-    note_account_switch(&state).await?;
     Ok(state.engine.status(false).await)
 }
 
@@ -691,7 +731,12 @@ pub async fn app_get_log_path() -> Result<Value, String> {
 /// names and `file://` links. Only ever open an existing local folder that belongs to the app or
 /// to a backed-up folder, so a malformed or injected path cannot launch something else.
 fn under_root(path: &Path, root: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let norm = |p: &Path| {
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = canon.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.trim_end_matches('\\').to_lowercase()
+    };
     let child = norm(path);
     let parent = norm(root);
     !parent.is_empty() && (child == parent || child.starts_with(&format!("{}\\", parent)))

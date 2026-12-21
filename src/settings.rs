@@ -157,11 +157,8 @@ pub fn clamp_settings(mut s: AppSettings) -> AppSettings {
     s.download_speed_limit_kbps = crate::util::clamp(s.download_speed_limit_kbps, 0, 1_048_576);
     // Up to 1 TB per file; 0 means no limit.
     s.max_upload_size_mb = crate::util::clamp(s.max_upload_size_mb, 0, 1_048_576);
-    s.remote_root = if s.remote_root.trim().is_empty() {
-        REMOTE_ROOT.to_string()
-    } else {
-        format!("/{}", s.remote_root.trim().trim_matches('/'))
-    };
+    s.remote_root = crate::util::normalize_remote_root(&s.remote_root)
+        .unwrap_or_else(|_| REMOTE_ROOT.to_string());
     s
 }
 
@@ -193,9 +190,21 @@ pub fn save_settings(s: &AppSettings) -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let p = settings_path();
     let tmp = p.with_extension("json.tmp");
+    let bak = p.with_extension("json.bak");
     std::fs::write(&tmp, serde_json::to_string_pretty(s)?)?;
-    let _ = std::fs::remove_file(&p);
-    std::fs::rename(&tmp, &p)?;
+    let had_prev = p.exists();
+    if had_prev {
+        let _ = std::fs::remove_file(&bak);
+        std::fs::rename(&p, &bak)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        if had_prev {
+            let _ = std::fs::rename(&bak, &p);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    let _ = std::fs::remove_file(&bak);
     apply_start_with_windows(s.start_with_windows)?;
     Ok(())
 }

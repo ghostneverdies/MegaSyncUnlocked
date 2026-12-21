@@ -98,7 +98,7 @@ impl TransferTracker {
 
     pub fn complete(&mut self, id: i64) {
         if let Some(item) = self.items.iter_mut().find(|t| t.id == id) {
-            item.done = item.size * 2;
+            item.done = item.size.saturating_mul(2);
             item.state = "done";
             item.error = None;
             item.finished_utc = Some(iso_now());

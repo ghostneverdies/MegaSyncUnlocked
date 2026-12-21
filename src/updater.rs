@@ -202,11 +202,13 @@ pub async fn apply(
     let tag = if tag.is_empty() { "latest".to_string() } else { tag };
 
     if state.installed {
-        let url = state
-            .installer_url
-            .clone()
-            .or_else(|| state.release_url.clone())
-            .context("No installer URL in cached update")?;
+        let Some(url) = state.installer_url.clone() else {
+            if let Some(release_url) = state.release_url.clone() {
+                open::that(&release_url)?;
+                return Ok(());
+            }
+            anyhow::bail!("No installer URL in cached update");
+        };
         let bytes = download(&url).await?;
         let temp = std::env::temp_dir().join(format!(
             "MegaSyncUnlocked-Setup-{}-{}.exe",
@@ -224,11 +226,13 @@ pub async fn apply(
             std::env::current_exe()?.to_string_lossy().into_owned(),
         ])?;
     } else if state.portable {
-        let url = state
-            .portable_url
-            .clone()
-            .or_else(|| state.release_url.clone())
-            .context("No portable URL in cached update")?;
+        let Some(url) = state.portable_url.clone() else {
+            if let Some(release_url) = state.release_url.clone() {
+                open::that(&release_url)?;
+                return Ok(());
+            }
+            anyhow::bail!("No portable URL in cached update");
+        };
         let bytes = download(&url).await?;
         let root = std::env::temp_dir().join(format!(
             "MegaSyncUnlocked-portable-{}-{}",

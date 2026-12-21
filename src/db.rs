@@ -8,6 +8,10 @@ use serde::Serialize;
 
 use crate::util::{normalize_rel, now_iso, parse_iso};
 
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -335,14 +339,18 @@ impl Db {
     }
 
     pub fn rename_remote_root(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        let old_trimmed = old.trim_end_matches('/');
+        let new_trimmed = new.trim_end_matches('/');
+        let prefix_len = old_trimmed.chars().count() as i64;
         let c = self.lock();
         c.execute(
             "UPDATE watched_folders SET remote_root=?2 WHERE lower(remote_root)=lower(?1)",
-            params![old, new],
+            params![old_trimmed, new_trimmed],
         )?;
         c.execute(
-            "UPDATE versions SET remote_path=?2 || substr(remote_path, ?3) WHERE lower(substr(remote_path,1,?3))=lower(?1)",
-            params![old, new.trim_end_matches('/'), (old.len() + 1) as i64],
+            "UPDATE versions SET remote_path=?2 || substr(remote_path, ?4) \
+             WHERE lower(remote_path)=lower(?1) OR (lower(substr(remote_path,1,?3))=lower(?1) AND substr(remote_path,?4,1)='/')",
+            params![old_trimmed, new_trimmed, prefix_len, prefix_len + 1],
         )?;
         Ok(())
     }
@@ -563,10 +571,10 @@ impl Db {
     pub fn mark_deleted_by_prefix(&self, folder_id: i64, rel_dir: &str) -> anyhow::Result<i64> {
         let c = self.lock();
         let dir = normalize_rel(rel_dir);
-        let pattern = format!("{}/%", dir.to_lowercase());
+        let pattern = format!("{}/%", escape_like(&dir.to_lowercase()));
         c.execute(
             "UPDATE files SET state='DeletedLocal', pending_snapshot=0, deleted_local_utc=?3, updated_utc=?3 \
-             WHERE folder_id=?1 AND state NOT IN ('Ignored','DeletedLocal') AND lower(rel_path) LIKE ?2",
+             WHERE folder_id=?1 AND state NOT IN ('Ignored','DeletedLocal') AND lower(rel_path) LIKE ?2 ESCAPE '\\'",
             params![folder_id, pattern, now_iso()],
         )
         .map(|n| n as i64)
@@ -653,12 +661,12 @@ impl Db {
         let pattern = if prefix.is_empty() {
             "%".to_string()
         } else {
-            format!("{}/%", prefix)
+            format!("{}/%", escape_like(&prefix))
         };
         let sql = format!(
             "SELECT v.id, v.file_id, v.created_utc, v.hash, v.size, v.remote_node_id, v.remote_path, v.reason, v.is_daily_checkpoint, f.rel_path \
              FROM versions v JOIN files f ON f.id=v.file_id \
-             WHERE f.folder_id=?1 AND lower(f.rel_path) LIKE ?2 \
+             WHERE f.folder_id=?1 AND lower(f.rel_path) LIKE ?2 ESCAPE '\\' \
              ORDER BY v.created_utc DESC, v.id DESC LIMIT ?3"
         );
         let mut stmt = c.prepare(&sql)?;
@@ -883,7 +891,8 @@ impl Db {
         }
         let c = self.lock();
         let mut stmt = c.prepare(
-            "SELECT f.id, f.folder_id, f.rel_path, f.size, f.last_snapshot_utc, f.version_count, w.local_path \
+            "SELECT f.id, f.folder_id, f.rel_path, f.size, f.last_snapshot_utc, \
+                    (SELECT COUNT(*) FROM versions v WHERE v.file_id=f.id), w.local_path \
              FROM files f JOIN watched_folders w ON w.id=f.folder_id \
              WHERE f.state NOT IN ('DeletedLocal','Ignored') ORDER BY f.rel_path",
         )?;
@@ -941,27 +950,29 @@ impl Db {
                 });
             }
             let mut acc = String::new();
-            for segment in rel_lower.split('/') {
-                acc = if acc.is_empty() {
-                    segment.to_string()
-                } else {
-                    format!("{}/{}", acc, segment)
-                };
-                if segment.contains(&needle) || full.to_lowercase().contains(&needle) {
-                    let entry = folders.entry((folder_id, acc.clone())).or_insert_with(|| {
-                        serde_json::json!({
-                            "folderId": folder_id,
-                            "name": segment,
-                            "relPath": acc,
-                            "prefix": acc,
-                            "folderPath": format!("{}\\{}", root.trim_end_matches('\\'), acc.replace('/', "\\")),
-                            "fileCount": 0,
-                            "size": 0,
-                            "lastSnapshotUtc": null
-                        })
-                    });
-                    entry["fileCount"] = serde_json::json!(entry["fileCount"].as_i64().unwrap_or(0) + 1);
-                    entry["size"] = serde_json::json!(entry["size"].as_i64().unwrap_or(0) + size);
+            if let Some((parent_dir, _)) = rel_lower.rsplit_once('/') {
+                for segment in parent_dir.split('/') {
+                    acc = if acc.is_empty() {
+                        segment.to_string()
+                    } else {
+                        format!("{}/{}", acc, segment)
+                    };
+                    if segment.contains(&needle) || full.to_lowercase().contains(&needle) {
+                        let entry = folders.entry((folder_id, acc.clone())).or_insert_with(|| {
+                            serde_json::json!({
+                                "folderId": folder_id,
+                                "name": segment,
+                                "relPath": acc,
+                                "prefix": acc,
+                                "folderPath": format!("{}\\{}", root.trim_end_matches('\\'), acc.replace('/', "\\")),
+                                "fileCount": 0,
+                                "size": 0,
+                                "lastSnapshotUtc": null
+                            })
+                        });
+                        entry["fileCount"] = serde_json::json!(entry["fileCount"].as_i64().unwrap_or(0) + 1);
+                        entry["size"] = serde_json::json!(entry["size"].as_i64().unwrap_or(0) + size);
+                    }
                 }
             }
         }
@@ -1193,9 +1204,6 @@ pub fn apply_pending_import() -> anyhow::Result<bool> {
             backup_path = Some(backup.to_string_lossy().into_owned());
         }
     }
-    for path in with_sidecars(&live) {
-        let _ = std::fs::remove_file(path);
-    }
     let imported = Db::open(&pending)?;
     imported.post_import_cleanup()?;
     imported.set_startup_in_settings(crate::settings::is_startup_registered())?;
@@ -1211,10 +1219,10 @@ pub fn apply_pending_import() -> anyhow::Result<bool> {
             detached.push(folder.local_path);
         }
     }
+    drop(imported);
     for path in with_sidecars(&live) {
         let _ = std::fs::remove_file(path);
     }
-    drop(imported);
     std::fs::rename(&pending, &live)?;
     let imported = Db::open(&live)?;
     let notice = serde_json::json!({

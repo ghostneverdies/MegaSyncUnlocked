@@ -197,14 +197,15 @@ pub fn is_excluded(rel: &str, settings: &AppSettings) -> bool {
 }
 
 pub fn is_self_path(path: &Path) -> bool {
-    let full = path.to_string_lossy().to_lowercase();
-    let data = crate::settings::app_data_dir().to_string_lossy().to_lowercase();
-    if full.starts_with(&data) {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let full = norm(path);
+    let data = norm(&crate::settings::app_data_dir());
+    if !data.is_empty() && (full == data || full.starts_with(&format!("{}\\", data))) {
         return true;
     }
     if let Ok(temp) = std::env::var("TEMP") {
-        let self_dir = PathBuf::from(temp).join(APP_NAME).to_string_lossy().to_lowercase();
-        if full.starts_with(&self_dir) {
+        let self_dir = norm(&PathBuf::from(temp).join(APP_NAME));
+        if !self_dir.is_empty() && (full == self_dir || full.starts_with(&format!("{}\\", self_dir))) {
             return true;
         }
     }

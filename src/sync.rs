@@ -40,6 +40,7 @@ struct RuntimeState {
     last_error: Option<String>,
     scanning: bool,
     last_mass_warning: Option<Instant>,
+    prune_offsets: HashMap<i64, usize>,
 }
 
 impl Default for RuntimeState {
@@ -52,6 +53,7 @@ impl Default for RuntimeState {
             last_error: None,
             scanning: false,
             last_mass_warning: None,
+            prune_offsets: HashMap::new(),
         }
     }
 }
@@ -941,7 +943,7 @@ impl SyncEngine {
         let settings = self.settings_snapshot();
         let size = crate::util::metadata_async(local).await?.len();
         let quota = self.mega.status().await;
-        if quota.storage_total > 0 && quota.storage_used + size * 2 > quota.storage_total {
+        if quota.storage_total > 0 && quota.storage_used.saturating_add(size) > quota.storage_total {
             return Err(anyhow!("MEGA storage is full. Free up space or upgrade your plan; uploads will retry automatically."));
         }
         version::create_snapshot(&self.db, &self.mega, &settings, folder, file, local, reason, known_hash, progress).await
@@ -1227,19 +1229,30 @@ impl SyncEngine {
             }
         }
 
-        for (file, reason) in snapshots {
-            let engine = self.clone();
-            let folder = folder.clone();
-            let local = crate::util::safe_join(&root, &file.rel_path).context("Invalid scan path")?;
-            let reason = match reason.as_str() {
-                "initial" => SnapshotReason::Initial,
-                "manual" => SnapshotReason::Manual,
-                "daily" => SnapshotReason::Daily,
-                _ => SnapshotReason::Change,
-            };
-            tokio::spawn(async move {
-                let _ = engine.do_snapshot(folder, file, local, reason, None).await;
-            });
+        let can_upload = self.mega.is_signed_in().await
+            && !settings.paused
+            && crate::settings::within_active_hours(&settings, crate::settings::local_hour_now());
+        if can_upload {
+            for (mut file, reason) in snapshots {
+                if file.id == 0 {
+                    match self.db.get_file_by_rel(folder.id, &file.rel_path)? {
+                        Some(saved) => file = saved,
+                        None => continue,
+                    }
+                }
+                let engine = self.clone();
+                let folder = folder.clone();
+                let local = crate::util::safe_join(&root, &file.rel_path).context("Invalid scan path")?;
+                let reason = match reason.as_str() {
+                    "initial" => SnapshotReason::Initial,
+                    "manual" => SnapshotReason::Manual,
+                    "daily" => SnapshotReason::Daily,
+                    _ => SnapshotReason::Change,
+                };
+                tokio::spawn(async move {
+                    let _ = engine.do_snapshot(folder, file, local, reason, None).await;
+                });
+            }
         }
         Ok(())
     }
@@ -1325,7 +1338,18 @@ impl SyncEngine {
             let folders = self.db.list_folders().unwrap_or_default();
             for folder in folders {
                 let files = self.db.list_folder_files(folder.id).unwrap_or_default();
-                for file in files.into_iter().take(20) {
+                if files.is_empty() {
+                    continue;
+                }
+                let batch = 20usize;
+                let start = {
+                    let mut runtime = self.runtime.lock().await;
+                    let off = runtime.prune_offsets.entry(folder.id).or_insert(0);
+                    let cur = if *off >= files.len() { 0 } else { *off };
+                    *off = if cur + batch >= files.len() { 0 } else { cur + batch };
+                    cur
+                };
+                for file in files.into_iter().skip(start).take(batch) {
                     if let Err(e) = version::prune(&self.db, &self.mega, &file, &self.settings_snapshot()).await {
                         logger::log("warn", &format!("Prune failed: {}", e), None);
                     }
@@ -1546,9 +1570,10 @@ impl SyncEngine {
             runtime.last_error = None;
         }
         let result = match folder_id {
-            Some(id) => match self.db.get_folder(id)? {
-                Some(folder) => self.initial_scan(&folder).await,
-                None => Err(anyhow!("Backup folder not found")),
+            Some(id) => match self.db.get_folder(id) {
+                Ok(Some(folder)) => self.initial_scan(&folder).await,
+                Ok(None) => Err(anyhow!("Backup folder not found")),
+                Err(e) => Err(e),
             },
             None => self.initial_scan_all().await,
         };
