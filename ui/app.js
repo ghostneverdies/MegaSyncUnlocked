@@ -55,7 +55,6 @@
     bannerHidden: false,
     dashView: 'activity',
     txView: 'all',
-    txSig: '',
     settingsLoaded: false,
     settingsBaseline: null,
     dirty: false,
@@ -63,6 +62,8 @@
     files: { folderId: null, folder: null, prefix: '', crumbs: [], token: 0, sig: '', back: [], fwd: [], sort: { key: 'name', dir: 1 }, xitems: [], xfoot: null, view: (() => { try { return localStorage.getItem('filesView') === 'grid' ? 'grid' : 'list'; } catch { return 'list'; } })() },
     search: { query: '', active: false, token: 0, timer: 0 },
     activitySig: '',
+    activityView: '',
+    activityKeys: [],
     rowMenu: null,
     verFolder: null,
     verFileId: null,
@@ -1476,10 +1477,35 @@
       });
       placeGlider(tabs);
       state.activitySig = '';
+      state.activityView = '';
+      state.activityKeys = [];
       renderActivity((state.status && state.status.recent) || []);
     });
   }
 
+  function activityKey(it) {
+    return [it.timeUtc || '', it.level || '', it.message || '', it.path || ''].join('\u0001');
+  }
+
+  function activityRow(it, i) {
+    const row = document.createElement('div');
+    row.className = 'activity-item';
+    row.style.setProperty('--i', Math.min(i || 0, 14));
+    const level = (it.level || 'info').toLowerCase();
+    const meta = it.path && !emailLike(it.path) ? sanitize(it.path) : '';
+    row.innerHTML = `
+      <div class="activity-dot ${esc(level)}"></div>
+      <div class="activity-main">
+        <div class="activity-msg">${esc(sanitize(it.message))}</div>
+        <div class="activity-meta">${esc(relTime(it.timeUtc))}${meta ? ' · ' + esc(meta) : ''}</div>
+      </div>`;
+    return row;
+  }
+
+  // The host sends the newest events first. Existing rows are kept as they are and only newly
+  // arrived events are inserted at the top, so a new "Snapshot saved" no longer rebuilds (and
+  // re-animates) the whole list. A full rebuild only happens when the list changes in any other
+  // way (tab switch, cleared history, sign-out).
   function renderActivity(items) {
     const list = $('#activityList');
     if (!list) return;
@@ -1487,33 +1513,41 @@
     const notifications = (items || []).filter(x => (x.level || 'info').toLowerCase() !== 'info');
     const filtered = view === 'notifications' ? notifications : (items || []);
     const shown = filtered.slice(0, 80);
-    const sig = view + '|' + JSON.stringify(shown);
-    if (state.activitySig === sig) return;
-    state.activitySig = sig;
+    const keys = shown.map(activityKey);
+    const keySig = keys.join('\u0002');
+    if (state.activityView === view && state.activitySig === keySig) return;
+    const oldView = state.activityView;
+    const oldKeys = state.activityKeys || [];
+    state.activityView = view;
+    state.activitySig = keySig;
+    state.activityKeys = keys;
     setText($('#dashSub'), view === 'notifications'
       ? `${notifications.length} notification(s)`
       : `${items.length} recent event(s)`);
-    list.replaceChildren();
     if (!shown.length) {
-      list.appendChild(view === 'notifications'
+      list.replaceChildren(view === 'notifications'
         ? emptyState('bell', 'No notifications', 'Warnings and errors will show up here.')
         : emptyState('clock', 'No activity yet', 'Events will appear here as files are backed up.'));
       return;
     }
-    shown.forEach((it, i) => {
-      const row = document.createElement('div');
-      row.className = 'activity-item';
-      row.style.setProperty('--i', Math.min(i, 14));
-      const level = (it.level || 'info').toLowerCase();
-      const meta = it.path && !emailLike(it.path) ? sanitize(it.path) : '';
-      row.innerHTML = `
-        <div class="activity-dot ${esc(level)}"></div>
-        <div class="activity-main">
-          <div class="activity-msg">${esc(sanitize(it.message))}</div>
-          <div class="activity-meta">${esc(relTime(it.timeUtc))}${meta ? ' · ' + esc(meta) : ''}</div>
-        </div>`;
-      list.appendChild(row);
-    });
+    // Number of new rows in front of the previously first row (0 when the old list is not part
+    // of the new one, e.g. after switching tabs or clearing).
+    const added = oldView === view && oldKeys.length && list.children.length === oldKeys.length
+      ? keys.indexOf(oldKeys[0]) : -1;
+    if (added > 0) {
+      let common = 0;
+      while (common < oldKeys.length && added + common < keys.length
+        && keys[added + common] === oldKeys[common]) common++;
+      if (common > 0) {
+        // Drop rows that fell off the 80-row window (they sit at the bottom) ...
+        while (list.children.length > common) list.lastElementChild.remove();
+        // ... and prepend the new ones, newest first.
+        for (let i = added - 1; i >= 0; i--) list.insertBefore(activityRow(shown[i], i), list.firstChild);
+        return;
+      }
+    }
+    list.replaceChildren();
+    shown.forEach((it, i) => list.appendChild(activityRow(it, i)));
   }
 
 
@@ -1530,7 +1564,6 @@
         x.setAttribute('aria-selected', x === b ? 'true' : 'false');
       });
       placeGlider(tabs);
-      state.txSig = '';
       renderTransfers(state.status);
     });
     // Per-transfer actions: Cancel stops an upload (the file stays pending), Retry starts it now.
@@ -1553,7 +1586,6 @@
         toast((err && err.message) || String(err), 'error');
       } finally {
         b.disabled = false;
-        state.txSig = '';
         queueMicrotask(() => renderTransfers(state.status));
       }
     });
@@ -1565,6 +1597,109 @@
     return clamp(Math.round((Number(t.done) || 0) * 100 / total), 0, 99);
   }
 
+  // State-dependent texts of a transfer row. Kept separate from the DOM so a row can be patched
+  // in place when only its progress changed.
+  function txParts(t) {
+    if (t.state === 'active') {
+      const pct = txPercent(t);
+      return {
+        meta: `Uploading${t.size ? ' · ' + pct + '% · ' + fmtBytes(t.size) : ''}`,
+        icon: 'refresh', bar: pct, action: 'cancel'
+      };
+    }
+    if (t.state === 'queued') {
+      return {
+        meta: `Waiting for a free upload slot${t.size ? ' · ' + fmtBytes(t.size) : ''}`,
+        icon: 'clock', bar: -1, action: 'cancel'
+      };
+    }
+    if (t.state === 'failed') {
+      return { meta: `Failed · ${sanitize(t.error || 'Unknown error')}`, icon: 'warning', bar: -1, action: 'retry' };
+    }
+    if (t.state === 'cancelled') {
+      return { meta: 'Cancelled · kept pending, will retry later or press Retry', icon: 'clock', bar: -1, action: 'retry' };
+    }
+    return { meta: `Transfer completed ${relTime(t.finishedUtc)}`, icon: 'check', bar: -1, action: '' };
+  }
+
+  function buildTxRow(t, i) {
+    const row = document.createElement('div');
+    row.className = 'tx-row enter ' + t.state;
+    row.dataset.id = String(t.id);
+    row.style.setProperty('--i', Math.min(i || 0, 14));
+    row.innerHTML = `
+      <div class="tx-file">${window.fileIcon ? window.fileIcon(t.name || t.path) : ''}</div>
+      <div class="tx-main">
+        <div class="tx-name"></div>
+        <div class="tx-meta"></div>
+        <div class="tx-bar" hidden><span></span></div>
+      </div>
+      <button class="btn subtle tx-act" type="button" hidden></button>
+      <div class="tx-state"><span class="glyph"></span></div>`;
+    row._tx = { state: '', name: null, path: null, meta: null, icon: null, bar: -2, action: null, actionId: null };
+    return row;
+  }
+
+  // Updates only the parts of a row that actually changed (meta text, bar width, icon, action
+  // button, state class). The row element itself stays, so the list never reloads or flickers.
+  function patchTxRow(row, t) {
+    const p = txParts(t);
+    const c = row._tx;
+    const nameEl = row.querySelector('.tx-name');
+    const metaEl = row.querySelector('.tx-meta');
+    const barEl = row.querySelector('.tx-bar');
+    const actEl = row.querySelector('.tx-act');
+    const glyphEl = row.querySelector('.tx-state .glyph');
+    const name = t.name || pathName(t.path);
+    const path = t.path || t.name || '';
+    if (c.name !== name || c.path !== path) {
+      nameEl.textContent = name;
+      nameEl.title = path;
+      c.name = name;
+      c.path = path;
+    }
+    if (c.state !== t.state) {
+      row.className = 'tx-row enter ' + t.state;
+      c.state = t.state;
+    }
+    if (c.meta !== p.meta) {
+      metaEl.textContent = p.meta;
+      c.meta = p.meta;
+    }
+    if (c.icon !== p.icon) {
+      glyphEl.innerHTML = window.ic ? window.ic(p.icon) : '';
+      c.icon = p.icon;
+    }
+    if (c.bar !== p.bar) {
+      if (p.bar < 0) {
+        barEl.hidden = true;
+        barEl.firstElementChild.style.width = '0%';
+      } else {
+        barEl.hidden = false;
+        barEl.firstElementChild.style.width = p.bar + '%';
+      }
+      c.bar = p.bar;
+    }
+    if (c.actionId !== t.id || c.action !== p.action) {
+      if (!p.action) {
+        actEl.hidden = true;
+        actEl.textContent = '';
+        actEl.removeAttribute('data-tx-act');
+        delete actEl.dataset.id;
+      } else {
+        actEl.hidden = false;
+        actEl.textContent = p.action === 'cancel' ? 'Cancel' : 'Retry';
+        actEl.dataset.txAct = p.action;
+        actEl.dataset.id = String(t.id);
+        actEl.disabled = false;
+      }
+      c.action = p.action;
+      c.actionId = t.id;
+    }
+  }
+
+  // Keyed, in-place transfer list: rows are created once per transfer, patched as progress
+  // arrives, reordered only when their order changes, and removed when they drop out of view.
   function renderTransfers(s) {
     if (!s) return;
     const list = $('#txList');
@@ -1580,9 +1715,6 @@
       view === 'active' ? (t.state === 'active' || t.state === 'queued')
         : view === 'done' ? t.state === 'done'
           : view === 'failed' ? (t.state === 'failed' || t.state === 'cancelled') : true);
-    const sig = view + '|' + JSON.stringify(shown.map(t => [t.id, t.state, t.done, t.finishedUtc]));
-    if (state.txSig === sig) return;
-    state.txSig = sig;
 
     const active = all.filter(t => t.state === 'active').length;
     const queued = all.filter(t => t.state === 'queued').length;
@@ -1592,53 +1724,45 @@
         ? `${queued} queued for upload · ${all.length - queued} recent`
         : (all.length ? `${all.length} recent transfer(s)` : 'Nothing is uploading right now.')));
 
-    list.replaceChildren();
     if (!shown.length) {
-      list.appendChild(emptyState('transfer',
-        view === 'failed' ? 'No failed transfers' : 'No transfers yet',
-        view === 'failed' ? 'Uploads that fail will be listed here and retried automatically.'
-          : 'Uploads show up here while files are being backed up to MEGA.'));
+      const emptyKey = 'empty:' + view;
+      if (list.dataset.empty !== emptyKey) {
+        list.dataset.empty = emptyKey;
+        list.replaceChildren(emptyState('transfer',
+          view === 'failed' ? 'No failed transfers' : 'No transfers yet',
+          view === 'failed' ? 'Uploads that fail will be listed here and retried automatically.'
+            : 'Uploads show up here while files are being backed up to MEGA.'));
+      }
       return;
     }
-    shown.forEach((t, i) => {
-      const row = document.createElement('div');
-      row.className = 'tx-row ' + t.state;
-      row.style.setProperty('--i', Math.min(i, 14));
-      let meta, icon;
-      if (t.state === 'active') {
-        const pct = txPercent(t);
-        meta = `Uploading${t.size ? ' · ' + pct + '% · ' + fmtBytes(t.size) : ''}`;
-        icon = 'refresh';
-      } else if (t.state === 'queued') {
-        meta = `Waiting for a free upload slot${t.size ? ' · ' + fmtBytes(t.size) : ''}`;
-        icon = 'clock';
-      } else if (t.state === 'failed') {
-        meta = `Failed · ${sanitize(t.error || 'Unknown error')}`;
-        icon = 'warning';
-      } else if (t.state === 'cancelled') {
-        meta = 'Cancelled · kept pending, will retry later or press Retry';
-        icon = 'clock';
-      } else {
-        meta = `Transfer completed ${relTime(t.finishedUtc)}`;
-        icon = 'check';
+    if (list.dataset.empty) {
+      delete list.dataset.empty;
+      list.replaceChildren();
+    }
+
+    const existing = new Map();
+    Array.from(list.children).forEach((el) => {
+      if (el.dataset && el.dataset.id != null) existing.set(el.dataset.id, el);
+      else el.remove();
+    });
+    const wanted = new Set(shown.map(t => String(t.id)));
+    for (const [id, el] of existing) {
+      if (!wanted.has(id)) {
+        el.remove();
+        existing.delete(id);
       }
-      const bar = t.state === 'active'
-        ? `<div class="tx-bar"><span style="width:${txPercent(t)}%"></span></div>` : '';
-      const running = t.state === 'active' || t.state === 'queued';
-      const action = running
-        ? `<button class="btn subtle tx-act" data-tx-act="cancel" data-id="${t.id}">Cancel</button>`
-        : (t.state === 'failed' || t.state === 'cancelled')
-          ? `<button class="btn subtle tx-act" data-tx-act="retry" data-id="${t.id}">Retry</button>` : '';
-      row.innerHTML = `
-        <div class="tx-file">${window.fileIcon ? window.fileIcon(t.name || t.path) : ''}</div>
-        <div class="tx-main">
-          <div class="tx-name" title="${esc(t.path || t.name)}">${esc(t.name || pathName(t.path))}</div>
-          <div class="tx-meta">${esc(meta)}</div>
-          ${bar}
-        </div>
-        ${action}
-        <div class="tx-state"><span class="glyph">${window.ic ? window.ic(icon) : ''}</span></div>`;
-      list.appendChild(row);
+    }
+    shown.forEach((t, i) => {
+      const id = String(t.id);
+      let row = existing.get(id);
+      if (!row) {
+        row = buildTxRow(t, i);
+        list.insertBefore(row, list.children[i] || null);
+      } else if (list.children[i] !== row) {
+        // Move the existing node (never re-created) so the order matches the host's list.
+        list.insertBefore(row, list.children[i] || null);
+      }
+      patchTxRow(row, t);
     });
   }
 
