@@ -2515,9 +2515,14 @@ img {
   gap: 12px;
   padding: 11px 12px;
   border-radius: 10px;
+  transition: background 0.14s;
+}
+
+/* Rows are patched in place while uploading, so the entrance animation only plays for rows
+   that were just created (class `enter` is set once by the UI). */
+.tx-row.enter {
   animation: rise 0.3s var(--ease) both;
   animation-delay: calc(var(--i, 0) * 26ms);
-  transition: background 0.14s;
 }
 
 .tx-row:hover {
@@ -2599,7 +2604,7 @@ img {
   height: 100%;
   border-radius: inherit;
   background: var(--accent);
-  transition: width 0.5s var(--ease);
+  transition: width 0.35s linear;
 }
 
 .tx-state {
