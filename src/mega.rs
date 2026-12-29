@@ -1,86 +1,62 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
-use futures::io::AsyncWriteExt as _;
-use mega::LastModified;
 use serde::{Deserialize, Serialize};
+use std::task::Context as TaskContext;
 use tokio::sync::Mutex;
-use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+use crate::mega_api::{self, Api, ErrorCode, Session};
+use crate::mega_crypto::{self, b64u_dec, b64u_enc, rsa::RsaPrivateKey};
+use crate::mega_node::{self, Node, Nodes};
 use crate::{logger, security, settings};
 
-/// Marker error for "the MEGA session is no longer valid", so callers can tell an expired session
-/// apart from a transient failure (network hiccup, quota, missing node, ...) without matching on
-/// error text.
 #[derive(Debug)]
 pub struct SessionExpired;
-
 impl std::fmt::Display for SessionExpired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MEGA session expired. Sign in again.")
-    }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "MEGA session expired. Sign in again.") }
 }
-
 impl std::error::Error for SessionExpired {}
 
-/// Marker error for "MEGA wants the 6-digit two-factor code" (account has 2FA enabled and no
-/// code was supplied, or the supplied code was not accepted).
 #[derive(Debug)]
 pub struct MfaRequired;
-
 impl std::fmt::Display for MfaRequired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Two-factor verification code required.")
-    }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Two-factor verification code required.") }
 }
-
 impl std::error::Error for MfaRequired {}
 
-/// True when `e` (or anything in its cause chain) is MEGA's EMFAREQUIRED answer.
-pub fn is_mfa_required(e: &anyhow::Error) -> bool {
-    e.chain().any(|cause| cause.is::<MfaRequired>())
-}
-
-/// True when `e` (or anything in its cause chain) means the MEGA session is no longer valid.
+pub fn is_mfa_required(e: &anyhow::Error) -> bool { e.chain().any(|c| c.is::<MfaRequired>()) }
 pub fn is_session_error(e: &anyhow::Error) -> bool {
-    e.chain().any(|cause| cause.is::<SessionExpired>())
+    e.chain().any(|c| c.is::<SessionExpired>() || c.downcast_ref::<mega_api::ApiError>().map(|a| matches!(a.code, ErrorCode::BadSession | ErrorCode::Access)).unwrap_or(false))
 }
 
-/// MEGA API codes that mean "this session id is no longer accepted".
-fn is_session_code(code: mega::ErrorCode) -> bool {
-    matches!(code, mega::ErrorCode::ESID)
-}
-
-fn is_session_mega_error(e: &mega::Error, allow_enoent: bool) -> bool {
-    match e {
-        mega::Error::MissingUserSession | mega::Error::InvalidSessionKind => true,
-        mega::Error::MegaError { code, .. } => {
-            is_session_code(*code) || (allow_enoent && *code == mega::ErrorCode::ENOENT)
+fn map_api_error(e: anyhow::Error, allow_enoent: bool) -> anyhow::Error {
+    if let Some(code) = mega_api::err_code(&e) {
+        match code {
+            ErrorCode::BadSession => return anyhow::Error::new(SessionExpired),
+            ErrorCode::MfaRequired => return anyhow::Error::new(MfaRequired),
+            ErrorCode::NotFound if allow_enoent => return e,
+            ErrorCode::OverQuota | ErrorCode::GoingOverquota | ErrorCode::Paywall =>
+                return anyhow!("MEGA storage quota exceeded. Free up space or upgrade your account."),
+            ErrorCode::TooManyConnections | ErrorCode::TooMany | ErrorCode::RateLimit =>
+                return anyhow!("MEGA is limiting transfers right now. Try again in a moment."),
+            ErrorCode::Expired => return anyhow!("MEGA transfer link expired. Try again."),
+            _ => {}
         }
-        _ => false,
     }
-}
-
-/// Converts a mega-rs error into an `anyhow::Error`, tagging session failures so the sync engine
-/// can react to them specifically.
-fn map_mega_error(e: mega::Error) -> anyhow::Error {
-    if is_session_mega_error(&e, false) {
-        anyhow::Error::new(SessionExpired)
-    } else {
-        anyhow!(e)
-    }
+    e
 }
 
 #[derive(Clone, Default)]
-struct AccountSnapshot {
-    email: Option<String>,
-    storage_total: u64,
-    storage_used: u64,
-}
+struct AccountSnapshot { email: Option<String>, storage_total: u64, storage_used: u64 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,45 +78,21 @@ pub struct MegaStatus {
     pub storage_sent: u64,
 }
 
-/// Shared rate limiter for transfers: callers reserve bytes and are told how long to wait before
-/// sending them. A limit of 0 KB/s means unlimited. One limiter is shared by all uploads (and one
-/// by all downloads), so the limit applies to the total bandwidth, not per file.
 pub struct RateLimiter {
     bytes_per_sec: AtomicU64,
     next_slot: std::sync::Mutex<Instant>,
 }
-
 impl RateLimiter {
-    pub fn new() -> Self {
-        Self {
-            bytes_per_sec: AtomicU64::new(0),
-            next_slot: std::sync::Mutex::new(Instant::now()),
-        }
-    }
-
-    /// Sets the limit in KB/s (1 KB = 1024 bytes); 0 removes the limit.
-    pub fn set_kbps(&self, kbps: u32) {
-        self.bytes_per_sec.store(kbps as u64 * 1024, AtomicOrdering::SeqCst);
-    }
-
-    pub fn limit_kbps(&self) -> u32 {
-        (self.bytes_per_sec.load(AtomicOrdering::SeqCst) / 1024) as u32
-    }
-
-    /// Reserves `bytes` and returns how long the caller should pause before transferring them.
-    pub fn reserve(&self, bytes: u64) -> Duration {
-        self.reserve_at(bytes, Instant::now())
-    }
-
+    pub fn new() -> Self { Self { bytes_per_sec: AtomicU64::new(0), next_slot: std::sync::Mutex::new(Instant::now()) } }
+    pub fn set_kbps(&self, kbps: u32) { self.bytes_per_sec.store(kbps as u64 * 1024, AtomicOrdering::SeqCst); }
+    #[allow(dead_code)]
+    pub fn limit_kbps(&self) -> u32 { (self.bytes_per_sec.load(AtomicOrdering::SeqCst) / 1024) as u32 }
+    pub fn reserve(&self, bytes: u64) -> Duration { self.reserve_at(bytes, Instant::now()) }
     fn reserve_at(&self, bytes: u64, now: Instant) -> Duration {
         let bps = self.bytes_per_sec.load(AtomicOrdering::SeqCst);
-        if bps == 0 || bytes == 0 {
-            return Duration::ZERO;
-        }
+        if bps == 0 || bytes == 0 { return Duration::ZERO; }
         let cost = Duration::from_secs_f64(bytes as f64 / bps as f64);
         let mut next = self.next_slot.lock().unwrap_or_else(|e| e.into_inner());
-        // When the connection was idle, start the schedule at "now" instead of building up credit;
-        // the first chunk still waits its own transfer time so the average rate stays at the limit.
         let start = if *next > now { *next } else { now };
         let slot_end = start + cost;
         *next = slot_end;
@@ -149,29 +101,27 @@ impl RateLimiter {
 }
 
 pub struct MegaClient {
-    inner: Mutex<Option<mega::Client>>,
+    api: Arc<Api>,
     credentials: Mutex<SavedCredentials>,
     expired: Mutex<bool>,
     sent: Arc<std::sync::Mutex<u64>>,
-    /// Global upload and download rate limiters (0 = unlimited).
     upload_limiter: Arc<RateLimiter>,
     download_limiter: Arc<RateLimiter>,
-    /// Serialises automatic re-authentication so parallel upload failures trigger a single login.
     reauth: Mutex<()>,
-    /// Cached account info (email + quota). Refreshed at most every `ACCOUNT_TTL`; also lets
-    /// `status()` answer while an upload holds the client lock.
     account: Mutex<Option<(Instant, AccountSnapshot)>>,
+    account_refresh: Mutex<()>,
+    nodes_cache: Mutex<Option<(Instant, Nodes)>>,
 }
 
 const ACCOUNT_TTL: Duration = Duration::from_secs(30);
-
-/// Counter for unique temporary names when several downloads finish at once.
+const NODES_TTL: Duration = Duration::from_secs(20);
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl MegaClient {
     pub fn new() -> Self {
+        let api = Api::new(Duration::from_secs(30), 4).expect("http client");
         Self {
-            inner: Mutex::new(None),
+            api: Arc::new(api),
             credentials: Mutex::new(SavedCredentials::default()),
             expired: Mutex::new(false),
             sent: Arc::new(std::sync::Mutex::new(0)),
@@ -179,31 +129,19 @@ impl MegaClient {
             download_limiter: Arc::new(RateLimiter::new()),
             reauth: Mutex::new(()),
             account: Mutex::new(None),
+            account_refresh: Mutex::new(()),
+            nodes_cache: Mutex::new(None),
         }
     }
 
-    /// Applies the upload speed limit (KB/s, 0 = unlimited) to every upload, including ones that
-    /// are already running.
-    pub fn set_upload_limit_kbps(&self, kbps: u32) {
-        self.upload_limiter.set_kbps(kbps);
-    }
+    pub fn set_upload_limit_kbps(&self, kbps: u32) { self.upload_limiter.set_kbps(kbps); }
+    pub fn set_download_limit_kbps(&self, kbps: u32) { self.download_limiter.set_kbps(kbps); }
 
-    /// Applies the download speed limit (KB/s, 0 = unlimited) to restores and version downloads.
-    pub fn set_download_limit_kbps(&self, kbps: u32) {
-        self.download_limiter.set_kbps(kbps);
-    }
-
-    fn credentials_path() -> PathBuf {
-        settings::app_data_dir().join("credentials.json")
-    }
+    fn credentials_path() -> PathBuf { settings::app_data_dir().join("credentials.json") }
 
     fn load_credentials() -> SavedCredentials {
-        let Ok(text) = std::fs::read_to_string(Self::credentials_path()) else {
-            return SavedCredentials::default();
-        };
-        let Ok(raw) = serde_json::from_str::<SavedCredentials>(&text) else {
-            return SavedCredentials::default();
-        };
+        let Ok(text) = std::fs::read_to_string(Self::credentials_path()) else { return SavedCredentials::default(); };
+        let Ok(raw) = serde_json::from_str::<SavedCredentials>(&text) else { return SavedCredentials::default(); };
         SavedCredentials {
             email: raw.email,
             password: raw.password.and_then(|v| security::unprotect_string(&v).ok()),
@@ -213,23 +151,11 @@ impl MegaClient {
 
     fn save_credentials(credentials: &SavedCredentials) -> anyhow::Result<()> {
         let path = Self::credentials_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
         let protected = SavedCredentials {
             email: credentials.email.clone(),
-            password: credentials
-                .password
-                .as_ref()
-                .map(|v| security::protect_string(v))
-                .transpose()
-                .map_err(|e| anyhow!(e))?,
-            session: credentials
-                .session
-                .as_ref()
-                .map(|v| security::protect_string(v))
-                .transpose()
-                .map_err(|e| anyhow!(e))?,
+            password: credentials.password.as_ref().map(|v| security::protect_string(v)).transpose().map_err(|e| anyhow!(e))?,
+            session: credentials.session.as_ref().map(|v| security::protect_string(v)).transpose().map_err(|e| anyhow!(e))?,
         };
         std::fs::write(path, serde_json::to_string_pretty(&protected)?)?;
         Ok(())
@@ -247,248 +173,216 @@ impl MegaClient {
         Ok(())
     }
 
-    fn new_client() -> anyhow::Result<mega::Client> {
-        mega::Client::builder()
-            .build(reqwest::Client::new())
-            .map_err(|e| anyhow!(e.to_string()))
-    }
-
-    /// Signs in with email and password. `mfa` is the current 6-digit two-factor code (or a
-    /// recovery code) for accounts that have 2FA enabled; when it is missing or rejected the
-    /// error is a `MfaRequired` marker so the UI can ask for the code.
     pub async fn login(&self, email: &str, password: &str, mfa: Option<&str>) -> anyhow::Result<()> {
-        let mut client = Self::new_client()?;
-        let mfa = mfa.map(str::trim).filter(|c| !c.is_empty());
-        if let Err(e) = client.login(email, password, mfa).await {
-            if matches!(e, mega::Error::MegaError { code: mega::ErrorCode::EMFAREQUIRED, .. }) {
-                logger::log(
-                    "info",
-                    if mfa.is_some() {
-                        "MEGA rejected the two-factor code"
-                    } else {
-                        "MEGA asked for a two-factor code"
-                    },
-                    Some(email),
-                );
-                return Err(anyhow::Error::new(MfaRequired));
-            }
-            let friendly = Self::friendly_login_error(&e);
-            logger::log("error", &format!("MEGA login failed: {} ({})", friendly, e), Some(email));
-            if matches!(e, mega::Error::MaxRetriesReached) {
-                // mega-rs hides why every attempt failed; ask MEGA directly and log the answer.
-                let probe = Self::probe_mega_api(email).await;
-                logger::log("error", &format!("MEGA API probe: {}", probe), None);
-                return Err(anyhow!("{} Details: {}", friendly, probe));
-            }
-            return Err(anyhow!(friendly));
-        }
-        let session = match client.serialize_session().await {
-            Ok(s) => s,
-            Err(e) => {
-                logger::log("error", &format!("MEGA login succeeded but the session could not be serialized: {}", e), Some(email));
-                return Err(anyhow!("Signed in, but the session could not be read: {}", e));
-            }
+        let email_lc = email.trim().to_lowercase();
+        let password = password.to_string();
+        let mfa = mfa.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+        let pre = self.api.command_noauth(serde_json::json!({"a":"us0","user": email_lc})).await
+            .map_err(|e| map_api_error(e, false))
+            .map_err(|e| self.friendly_login_error(e, &email_lc))?;
+        let pre = mega_api::parse_prelogin(&pre).map_err(|e| self.friendly_login_error(e, &email_lc))?;
+
+        let (key, uh) = if pre.v == 2 {
+            let salt = b64u_dec(pre.s.as_deref().unwrap_or("")).map_err(|_| anyhow!("MEGA login failed: missing salt"))?;
+            mega_crypto::derive_v2(password.as_bytes(), &salt)
+        } else {
+            let k = mega_crypto::prepare_key_v1(password.as_bytes());
+            let uh = mega_crypto::stringhash(&email_lc, &k);
+            (k, uh)
         };
+
+        let sek: [u8; 16] = mega_crypto::random_bytes();
+        let mut cmd = serde_json::json!({"a":"us", "user": email_lc, "uh": uh, "sek": b64u_enc(&sek)});
+        if let Some(mfa) = &mfa { cmd["mfa"] = serde_json::json!(mfa); }
+        let resp = self.api.command_noauth(cmd).await.map_err(|e| {
+            let e = map_api_error(e, false);
+            if is_mfa_required(&e) {
+                if mfa.is_some() { logger::log("info", "MEGA rejected the two-factor code", Some(&email_lc)); }
+                else { logger::log("info", "MEGA asked for a two-factor code", Some(&email_lc)); }
+                return anyhow::Error::new(MfaRequired);
+            }
+            self.friendly_login_error(e, &email_lc)
+        })?;
+        let login = mega_api::parse_login(&resp).map_err(|e| self.friendly_login_error(e, &email_lc))?;
+
+        let (sid, master_key) = self.finish_login(&login, &key).await.map_err(|e| self.friendly_login_error(e, &email_lc))?;
+        let sek = login.sek.as_deref().and_then(|s| b64u_dec(s).ok()).and_then(|b| b.try_into().ok()).unwrap_or(sek);
+        let session = Session { sid, master_key, user_handle: login.u.clone().unwrap_or_default(), sek: Some(sek) };
+        self.api.set_session(Some(session.clone())).await;
+
         {
             let mut credentials = self.credentials.lock().await;
-            credentials.email = Some(email.to_string());
-            credentials.password = Some(password.to_string());
-            credentials.session = Some(session);
-            // Failing to persist credentials (e.g. DPAPI trouble) must not undo a successful login.
-            if let Err(e) = Self::save_credentials(&credentials) {
-                logger::log("warn", &format!("Signed in, but could not save credentials for next launch: {}", e), None);
-            }
+            credentials.email = Some(email_lc.clone());
+            credentials.password = Some(password);
+            credentials.session = Some(session.serialize());
+            if let Err(e) = Self::save_credentials(&credentials) { logger::log("warn", &format!("Signed in, but could not save credentials: {}", e), None); }
         }
         *self.expired.lock().await = false;
         *self.account.lock().await = None;
-        *self.inner.lock().await = Some(client);
-        logger::log("info", "Signed in to MEGA", Some(email));
+        *self.nodes_cache.lock().await = None;
+        logger::log("info", "Signed in to MEGA", Some(&email_lc));
         Ok(())
     }
 
-    /// Sends the plain (password-free) prelogin request straight to MEGA and describes the outcome.
-    /// mega-rs retries silently and only reports "maximum retries", which hides whether the cause is
-    /// the network, TLS, an HTTP status, or a MEGA error code.
-    async fn probe_mega_api(email: &str) -> String {
-        let body = serde_json::json!([{ "a": "us0", "user": email.to_lowercase() }]);
-        let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build() {
-            Ok(c) => c,
-            Err(e) => return format!("could not build HTTP client: {}", e),
-        };
-        match client.post("https://g.api.mega.co.nz/cs?id=0").json(&body).send().await {
-            Err(e) => format!("request failed before reaching MEGA: {}", e),
-            Ok(resp) => {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                let text: String = text.chars().take(300).collect();
-                format!("HTTP {} from MEGA, body: {}", status, text)
+    async fn finish_login(&self, login: &mega_api::LoginResp, password_key: &[u8; 16]) -> anyhow::Result<(String, [u8; 16])> {
+        let mut master = b64u_dec(login.k.as_deref().ok_or_else(|| anyhow!("MEGA login response missing key"))?)?;
+        if master.len() < 16 { return Err(anyhow!("MEGA login response key invalid")); }
+        mega_crypto::aes128_ecb_decrypt_in_place(password_key, &mut master);
+        let master_key: [u8;16] = master[..16].try_into().unwrap();
+
+        if let Some(csid) = &login.csid {
+            let mut privk = b64u_dec(login.privk.as_deref().ok_or_else(|| anyhow!("MEGA login response missing private key"))?)?;
+            mega_crypto::aes128_ecb_decrypt_in_place(&master_key, &mut privk);
+            let rsa = RsaPrivateKey::from_mpi_bytes(&privk)?;
+            let csid_bytes = b64u_dec(csid)?;
+            let (m, _) = mega_crypto::mpi_decode(&csid_bytes)?;
+            let sid_bytes = rsa.decrypt(m)?;
+            if sid_bytes.len() < 43 {
+                return Err(anyhow!("MEGA login returned a malformed session id"));
             }
+            let sid = b64u_enc(&sid_bytes[..43]);
+            return Ok((sid, master_key));
         }
+        if let Some(tsid) = &login.tsid {
+            return Ok((tsid.clone(), master_key));
+        }
+        Err(anyhow!("MEGA login response missing session id"))
     }
 
-    /// Turn mega-rs errors into something a person can act on.
-    fn friendly_login_error(e: &mega::Error) -> String {
-        use mega::ErrorCode;
-        match e {
-            mega::Error::MegaError { code, .. } => match code {
-                ErrorCode::ENOENT => "Incorrect email or password.".to_string(),
-                ErrorCode::EARGS => "MEGA rejected the request. Check that the email address is valid.".to_string(),
-                ErrorCode::EMFAREQUIRED => "Two-factor verification code required.".to_string(),
-                ErrorCode::EBLOCKED => "This MEGA account is blocked.".to_string(),
-                ErrorCode::ERATELIMIT | ErrorCode::ETOOMANY | ErrorCode::EAGAIN => {
-                    "MEGA is rate limiting sign-ins. Wait a few minutes and try again.".to_string()
-                }
-                ErrorCode::ETEMPUNAVAIL => "MEGA is temporarily unavailable. Try again shortly.".to_string(),
-                other => format!("MEGA refused the sign-in: {}.", other),
-            },
-            mega::Error::ReqwestError { .. } => {
-                format!("Could not reach MEGA. Check your internet connection. ({})", e)
-            }
-            other => format!("Sign-in failed: {}", other),
+    fn friendly_login_error(&self, e: anyhow::Error, _email: &str) -> anyhow::Error {
+        if is_mfa_required(&e) { return e; }
+        if let Some(code) = mega_api::err_code(&e) {
+            let msg = match code {
+                ErrorCode::NotFound => "Incorrect email or password.".to_string(),
+                ErrorCode::BadArgs => "MEGA rejected the request. Check that the email address is valid.".to_string(),
+                ErrorCode::MfaRequired => "Two-factor verification code required.".to_string(),
+                ErrorCode::Blocked => "This MEGA account is blocked.".to_string(),
+                ErrorCode::RateLimit | ErrorCode::TooMany | ErrorCode::TryAgain => "MEGA is rate limiting sign-ins. Wait a few minutes and try again.".to_string(),
+                ErrorCode::TempUnavailable => "MEGA is temporarily unavailable. Try again shortly.".to_string(),
+                other => format!("MEGA refused the sign-in: {}.", other.as_i64()),
+            };
+            return anyhow!(msg);
         }
+        let msg = e.to_string();
+        if msg.contains("timeout") || msg.contains("dns") || msg.contains("connection") {
+            return anyhow!("Could not reach MEGA. Check your internet connection. ({})", msg);
+        }
+        anyhow!("Sign-in failed: {}", msg)
     }
 
     pub async fn login_session(&self, session: &str, email: Option<&str>) -> anyhow::Result<()> {
-        let mut client = Self::new_client()?;
-        if let Err(e) = client.resume_session(session).await {
-            logger::log("error", &format!("Session sign-in failed: {}", e), None);
-            return Err(anyhow!("That session token was not accepted: {}", e));
-        }
+        self.resume_session_inner(session).await?;
         {
             let mut credentials = self.credentials.lock().await;
-            // A session sign-in does not prove the password of the previously signed-in account,
-            // so never keep an old password around for automatic re-authentication.
             credentials.password = None;
-            credentials.email = email.map(str::to_string);
-            credentials.session = Some(session.to_string());
-            if let Err(e) = Self::save_credentials(&credentials) {
-                logger::log("warn", &format!("Signed in, but could not save the session for next launch: {}", e), None);
-            }
+            if let Some(email) = email { credentials.email = Some(email.to_string()); }
+            if let Some(s) = self.api.get_session().await { credentials.session = Some(s.serialize()); }
+            if let Err(e) = Self::save_credentials(&credentials) { logger::log("warn", &format!("Signed in, but could not save the session: {}", e), None); }
         }
         *self.expired.lock().await = false;
         *self.account.lock().await = None;
-        *self.inner.lock().await = Some(client);
+        *self.nodes_cache.lock().await = None;
         logger::log("info", "Signed in to MEGA with a session", None);
         Ok(())
     }
 
-    pub async fn resume_session(&self, session: &str) -> anyhow::Result<()> {
-        let mut client = Self::new_client()?;
-        match client.resume_session(session).await {
-            Ok(()) => {
-                *self.expired.lock().await = false;
-                *self.inner.lock().await = Some(client);
-                Ok(())
-            }
+    async fn resume_session_inner(&self, token: &str) -> anyhow::Result<()> {
+        let session = if let Some((sid, key_enc)) = Session::deserialize_legacy(token) {
+            // Legacy mega-rs v1 session: master key is encrypted with a SEK we exchange with MEGA.
+            let sek = mega_crypto::random_bytes::<16>();
+            let resp = self.api.command_with_sid(serde_json::json!({"a":"us", "sek": b64u_enc(&sek)}), &sid).await
+                .map_err(|e| map_api_error(e, false))?;
+            let login = mega_api::parse_login(&resp)?;
+            let resp_sek: [u8; 16] = b64u_dec(login.sek.as_deref().ok_or_else(|| anyhow!("MEGA session response missing sek"))?)?
+                .try_into().map_err(|_| anyhow!("MEGA session response sek invalid"))?;
+            let mut key = key_enc;
+            mega_crypto::aes128_ecb_decrypt_in_place(&resp_sek, &mut key);
+            Session { sid, master_key: key, user_handle: login.u.unwrap_or_default(), sek: Some(resp_sek) }
+        } else {
+            Session::deserialize(token).context("That session token was not accepted")?
+        };
+        self.api.set_session(Some(session.clone())).await;
+        match self.api.command(serde_json::json!({"a":"ug"})).await {
+            Ok(_) => Ok(()),
             Err(e) => {
-                *self.expired.lock().await = true;
-                Err(anyhow!(e.to_string()))
+                self.api.set_session(None).await;
+                Err(map_api_error(e, false))
             }
+        }
+    }
+
+    pub async fn resume_session(&self, session: &str) -> anyhow::Result<()> {
+        match self.resume_session_inner(session).await {
+            Ok(()) => { *self.expired.lock().await = false; Ok(()) }
+            Err(e) => { *self.expired.lock().await = true; Err(e) }
         }
     }
 
     pub async fn reauthenticate(&self) -> anyhow::Result<bool> {
         let _guard = self.reauth.lock().await;
-        // Another task may have re-authenticated while this one waited for the lock.
-        if self.is_signed_in().await {
-            *self.expired.lock().await = false;
-            return Ok(true);
-        }
+        if self.is_signed_in().await { *self.expired.lock().await = false; return Ok(true); }
         let credentials = self.credentials.lock().await.clone();
-        let Some(password) = credentials.password.clone() else {
-            return Ok(false);
-        };
-        let email = credentials.email.clone().context("Missing saved email")?;
+        let Some(password) = credentials.password.clone() else { return Ok(false); };
+        let Some(email) = credentials.email.clone() else { return Ok(false); };
         match self.login(&email, &password, None).await {
             Ok(()) => Ok(true),
-            // Accounts with 2FA cannot re-authenticate silently: the user must type the code.
-            Err(e) if is_mfa_required(&e) => {
-                logger::log("info", "Session expired; two-factor sign-in required", Some(&email));
-                Ok(false)
-            }
+            Err(e) if is_mfa_required(&e) => { logger::log("info", "Session expired; two-factor sign-in required", Some(&email)); Ok(false) }
             Err(e) => Err(e),
         }
     }
 
     pub async fn logout(&self) {
-        {
-            let mut guard = self.inner.lock().await;
-            if let Some(client) = guard.as_mut() {
-                let _ = client.logout().await;
-            }
-            *guard = None;
-        }
+        let _ = self.api.command(serde_json::json!({"a":"sml"})).await;
+        self.api.set_session(None).await;
         *self.credentials.lock().await = SavedCredentials::default();
         *self.expired.lock().await = false;
         *self.account.lock().await = None;
+        *self.nodes_cache.lock().await = None;
         *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         let _ = std::fs::remove_file(Self::credentials_path());
         logger::log("info", "Signed out of MEGA", None);
     }
 
-    pub async fn is_signed_in(&self) -> bool {
-        self.inner.lock().await.is_some()
-    }
+    pub async fn is_signed_in(&self) -> bool { self.api.get_session().await.is_some() }
 
-    pub async fn status(&self) -> MegaStatus {
+    pub async fn cached_status(&self) -> MegaStatus {
         let credentials = self.credentials.lock().await.clone();
-        let signed_in = self.is_signed_in().await;
-        let mut snapshot = self.account.lock().await.clone().map(|(at, snap)| (at, snap));
-        let mut out = MegaStatus {
-            signed_in,
+        let snapshot = self.account.lock().await.clone();
+        MegaStatus {
+            signed_in: self.api.get_session().await.is_some(),
             session_expired: *self.expired.lock().await,
             email: snapshot.as_ref().and_then(|(_, s)| s.email.clone()),
             saved_email: credentials.email.clone(),
             storage_total: snapshot.as_ref().map(|(_, s)| s.storage_total).unwrap_or(0),
             storage_used: snapshot.as_ref().map(|(_, s)| s.storage_used).unwrap_or(0),
             storage_sent: *self.sent.lock().unwrap_or_else(|e| e.into_inner()),
-        };
-        if !signed_in {
-            return out;
         }
-        let fresh = snapshot
-            .as_ref()
-            .map(|(at, _)| at.elapsed() < ACCOUNT_TTL)
-            .unwrap_or(false);
-        if fresh {
-            return out;
-        }
-        // Never wait for an upload to release the client just to refresh the account card: serve
-        // the cached values and try again on the next status call.
-        let Ok(guard) = self.inner.try_lock() else {
-            return out;
-        };
-        let Some(client) = guard.as_ref() else {
-            return out;
-        };
-        let mut snap = snapshot.take().map(|(_, s)| s).unwrap_or_default();
-        let mut changed = false;
-        match client.get_current_user_info().await {
-            Ok(info) => {
-                snap.email = Some(info.email);
-                changed = true;
-            }
+    }
+
+    pub async fn status(&self) -> MegaStatus {
+        let mut out = self.cached_status().await;
+        if !out.signed_in { return out; }
+        let snapshot = self.account.lock().await.clone();
+        let fresh = snapshot.as_ref().map(|(at, _)| at.elapsed() < ACCOUNT_TTL).unwrap_or(false);
+        if fresh { return out; }
+        let Ok(_refresh) = self.account_refresh.try_lock() else { return out; };
+        let snapshot = self.account.lock().await.clone();
+        if snapshot.as_ref().map(|(at, _)| at.elapsed() < ACCOUNT_TTL).unwrap_or(false) { return out; }
+
+        let mut snap = snapshot.map(|(_, s)| s).unwrap_or_default();
+        match self.api.command(serde_json::json!({"a":"ug"})).await {
+            Ok(v) => { if let Ok(u) = mega_api::parse_user(&v) { snap.email = u.email; } }
             Err(e) => {
                 logger::log("warn", &format!("MEGA account lookup failed: {}", e), None);
-                if is_session_mega_error(&e, false) {
-                    *self.expired.lock().await = true;
-                    out.session_expired = true;
-                }
+                if is_session_error(&e) { *self.expired.lock().await = true; out.session_expired = true; }
             }
         }
-        if snap.storage_total == 0 || changed {
-            match client.get_storage_quotas().await {
-                Ok(quotas) => {
-                    snap.storage_total = quotas.memory_total;
-                    snap.storage_used = quotas.memory_used;
-                    changed = true;
-                }
-                Err(e) => logger::log("warn", &format!("MEGA quota lookup failed: {}", e), None),
-            }
+        match self.api.command(serde_json::json!({"a":"uq","strg":1,"xfer":1,"pro":0})).await {
+            Ok(v) => { if let Ok(q) = mega_api::parse_quota(&v) { snap.storage_total = q.mstrg.unwrap_or(0); snap.storage_used = q.cstrg.unwrap_or(0); } }
+            Err(e) => logger::log("warn", &format!("MEGA quota lookup failed: {}", e), None),
         }
-        if changed {
-            *self.account.lock().await = Some((Instant::now(), snap.clone()));
-        }
+        *self.account.lock().await = Some((Instant::now(), snap.clone()));
         out.email = snap.email.clone();
         out.storage_total = snap.storage_total;
         out.storage_used = snap.storage_used;
@@ -497,117 +391,84 @@ impl MegaClient {
 
     pub async fn mark_expired(&self) {
         *self.expired.lock().await = true;
-        *self.inner.lock().await = None;
+        self.api.set_session(None).await;
         *self.account.lock().await = None;
+        *self.nodes_cache.lock().await = None;
     }
+    #[allow(dead_code)]
+    pub async fn clear_expired(&self) { *self.expired.lock().await = false; }
 
-    pub async fn clear_expired(&self) {
-        *self.expired.lock().await = false;
-    }
+    fn normalize_path(path: &str) -> String { mega_node::normalize_path(path) }
 
-    fn normalize_path(path: &str) -> String {
-        let unified = path.trim().replace('\\', "/");
-        let parts: Vec<&str> = unified
-            .trim_matches('/')
-            .split('/')
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{}", parts.join("/"))
+    async fn fetch_nodes(&self, force: bool) -> anyhow::Result<Nodes> {
+        if !force {
+            if let Some((at, nodes)) = self.nodes_cache.lock().await.clone() {
+                if at.elapsed() < NODES_TTL { return Ok(nodes); }
+            }
         }
-    }
-
-    /// Resolves a path such as `/Backups/Docs` starting from the Cloud Drive root.
-    ///
-    /// mega-rs's own `Nodes::get_node_by_path` treats the *first* segment as the name of a root node
-    /// (the Cloud Drive root is literally named "Root"), so a plain `/Backups/Docs` never matches and
-    /// even `/` resolves to nothing. That made every lookup fail with "parent folder is missing"
-    /// before a folder could be created.
-    fn node_at<'a>(nodes: &'a mega::Nodes, path: &str) -> Option<&'a mega::Node> {
-        let mut node = nodes.cloud_drive()?;
-        for segment in path.split('/').filter(|s| !s.is_empty()) {
-            node = node.children().iter().find_map(|handle| {
-                let child = nodes.get_node_by_handle(handle)?;
-                (child.name() == segment).then_some(child)
-            })?;
-        }
-        Some(node)
-    }
-
-    async fn find_handle(client: &mega::Client, path: &str) -> anyhow::Result<Option<String>> {
-        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-        let path = Self::normalize_path(path);
-        Ok(Self::node_at(&nodes, &path).map(|n| n.handle().to_string()))
-    }
-
-    /// Resolves `path`, creating any missing folders. The whole tree is fetched once; only when a
-    /// folder has to be created does the tree get re-read (the next call then sees it) — instead
-    /// of fetching the full node list once per path segment.
-    async fn ensure_dir(client: &mega::Client, path: &str) -> anyhow::Result<String> {
-        let path = Self::normalize_path(path);
-        if path == "/" {
-            let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-            return nodes
-                .cloud_drive()
-                .map(|n| n.handle().to_string())
-                .context("MEGA cloud drive root is missing");
-        }
-        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-        let max_attempts = segments.len() + 3;
-        for _ in 0..max_attempts {
-            let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-            let mut current = String::new();
-            let mut handle = String::new();
-            let mut missing_from = None;
-            for (i, segment) in segments.iter().enumerate() {
-                let next = if current.is_empty() {
-                    format!("/{}", segment)
-                } else {
-                    format!("{}/{}", current, segment)
-                };
-                match Self::node_at(&nodes, &next) {
-                    Some(node) => {
-                        if !node.kind().is_folder() {
-                            return Err(anyhow!("MEGA path is not a folder: {}", next));
+        let session = self.api.get_session().await.ok_or_else(|| anyhow!("Sign in to MEGA before backing up files"))?;
+        let v = self.api.command(serde_json::json!({"a":"f","c":1})).await.map_err(|e| map_api_error(e, false))?;
+        let resp = mega_api::parse_fetch_nodes(&v)?;
+        let mut share_keys: HashMap<String, [u8; 16]> = HashMap::new();
+        if !session.user_handle.is_empty() {
+            let cmd = serde_json::json!({"a":"uga", "u": session.user_handle, "ua": "^!keys", "v": 1});
+            if let Ok(resp) = self.api.command(cmd).await {
+                if let Ok(attr_v) = mega_api::parse_user_attributes(&resp) {
+                    if let Some(av) = attr_v.av {
+                        if let Some(keys) = mega_node::decrypt_share_keys(&av, &session.master_key) {
+                            share_keys = keys;
                         }
-                        handle = node.handle().to_string();
-                        current = next;
-                    }
-                    None => {
-                        missing_from = Some(i);
-                        break;
                     }
                 }
             }
-            if let Some(i) = missing_from {
-                let parent_path = if current.is_empty() { "/".to_string() } else { current.clone() };
-                let parent = Self::node_at(&nodes, &parent_path)
-                    .with_context(|| format!("MEGA parent folder is missing: {}", parent_path))?;
-                client
-                    .create_folder(parent, segments[i])
-                    .await
-                    .map_err(map_mega_error)?;
+        }
+        let nodes = Nodes::build(resp.f, &session.master_key, &share_keys);
+        *self.nodes_cache.lock().await = Some((Instant::now(), nodes.clone()));
+        Ok(nodes)
+    }
+
+    async fn ensure_dir(&self, path: &str) -> anyhow::Result<Node> {
+        let path = Self::normalize_path(path);
+        let mut nodes = self.fetch_nodes(false).await?;
+        if path == "/" { return nodes.cloud_drive().cloned().context("MEGA cloud drive root is missing"); }
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let mut current = String::new();
+        let mut parent = nodes.cloud_drive().cloned().context("MEGA cloud drive root is missing")?;
+        for seg in segments {
+            current = if current.is_empty() { format!("/{}", seg) } else { format!("{}/{}", current, seg) };
+            if let Some(found) = nodes.resolve_path(&current).cloned() {
+                if !found.kind.is_folder() { return Err(anyhow!("MEGA path is not a folder: {}", current)); }
+                parent = found;
                 continue;
             }
-            return Ok(handle);
+            let created = self.create_folder_node(&parent, seg).await?;
+            nodes = self.fetch_nodes(true).await?;
+            parent = nodes.get(&created).cloned().or_else(|| nodes.resolve_path(&current).cloned())
+                .with_context(|| format!("Could not resolve MEGA folder after creating it: {}", current))?;
         }
-        Err(anyhow!("Could not verify MEGA folder path after creating it: {}", path))
+        Ok(parent)
     }
 
-    pub async fn ensure_root(&self, path: &str) -> anyhow::Result<()> {
-        let guard = self.inner.lock().await;
-        let client = guard
-            .as_ref()
-            .context("Sign in to MEGA before backing up files")?;
-        Self::ensure_dir(client, path).await?;
-        Ok(())
+    async fn create_folder_node(&self, parent: &Node, name: &str) -> anyhow::Result<String> {
+        let session = self.api.get_session().await.ok_or_else(|| anyhow!("Sign in to MEGA"))?;
+        let key: [u8;16] = mega_crypto::random_bytes();
+        let attr = mega_node::encrypt_attrs(name, &key)?;
+        let mut enc_key = key;
+        mega_crypto::aes128_ecb_encrypt_in_place(&session.master_key, &mut enc_key);
+        let cmd = serde_json::json!({"a":"p","t": parent.handle, "n":[{"h":"xxxxxxxx","t":1,"a":attr,"k": b64u_enc(&enc_key)}], "i": mega_crypto::random_id(10)});
+        let v = self.api.command(cmd).await.map_err(|e| map_api_error(e, false))?;
+        let h = v.get("f").and_then(|f| f.get(0)).and_then(|n| n.get("h")).and_then(|h| h.as_str()).unwrap_or("").to_string();
+        *self.nodes_cache.lock().await = None;
+        if h.is_empty() { return Err(anyhow!("MEGA did not return the new folder handle")); }
+        Ok(h)
     }
 
-    /// Uploads `local_path` as `name` inside `remote_dir`. `on_progress` (optional) is called with
-    /// the number of bytes read since the previous call, so several uploads can report their own
-    /// progress independently.
+    #[allow(dead_code)]
+    pub async fn ensure_root(&self, path: &str) -> anyhow::Result<()> { self.ensure_dir(path).await.map(|_| ()) }
+
+    /// Uploads a file with bounded memory (<= ~6 MiB regardless of file size): reads the file
+    /// in MEGA chunk sizes, computes the condensed MAC and sparse CRC fingerprint while
+    /// streaming AES-128-CTR ciphertext to MEGA.
     pub async fn upload_file(
         &self,
         remote_dir: &str,
@@ -616,455 +477,260 @@ impl MegaClient {
         modified: DateTime<Utc>,
         on_progress: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
     ) -> anyhow::Result<u64> {
-        let guard = self.inner.lock().await;
-        let client = guard
-            .as_ref()
-            .context("Sign in to MEGA before backing up files")?;
-        let parent_handle = Self::ensure_dir(client, remote_dir).await?;
-        // Long paths and files another program briefly holds open are handled by the helper.
-        let file = crate::util::open_for_read_async(local_path).await?;
-        let size = file.metadata().await?.len();
-        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-        let parent = nodes
-            .get_node_by_handle(&parent_handle)
-            .context("MEGA destination folder is missing")?;
-        let sent = self.sent.clone();
-        let reader = ProgressReader {
-            inner: file.compat(),
-            limiter: Some(self.upload_limiter.clone()),
-            delay: None,
-            on_progress: Box::new(move |delta| {
-                {
-                    let mut total = sent.lock().unwrap_or_else(|e| e.into_inner());
-                    *total = total.saturating_add(delta);
+        let session = self.api.get_session().await.ok_or_else(|| anyhow!("Sign in to MEGA before backing up files"))?;
+        let parent = self.ensure_dir(remote_dir).await?;
+
+        let local_lp = crate::util::long_path(local_path);
+        let meta = tokio::fs::metadata(&local_lp).await
+            .with_context(|| format!("Could not read local file: {}", local_path.display()))?;
+        let size = meta.len();
+        let modified_ts = modified.timestamp().max(0);
+
+        // Sparse CRC32 fingerprint reads only ~8 KiB spread over the file; run it alongside the upload.
+        let sparse_path = local_lp.clone();
+        let sparse_task = tokio::task::spawn_blocking(move || -> anyhow::Result<[u8; 16]> {
+            let mut f = std::fs::File::open(&sparse_path)?;
+            Ok(mega_crypto::sparse_checksum(&mut f, size)?)
+        });
+
+        let (aes_key, iv8, _mac, mut file_key) = mega_crypto::make_file_key();
+
+        let up = self.api.command(serde_json::json!({"a":"u","s": size,"ssl": 2})).await.map_err(|e| map_api_error(e, false))?;
+        let purl = up.get("p").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("MEGA upload URL missing"))?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(4);
+        let producer_path = local_lp.clone();
+        let producer_cb = on_progress.clone();
+        let producer = tokio::task::spawn_blocking(move || -> anyhow::Result<[u8; 8]> {
+            let mut file = std::fs::File::open(&producer_path)?;
+            let mut condensed = mega_crypto::CondensedMac::new(&aes_key, &iv8);
+            let mut buf = Vec::with_capacity(128 * 1024);
+            let mut offset = 0u64;
+            let mut chunk_iter = mega_crypto::chunk_sizes();
+            let mut next_size = chunk_iter.next().unwrap_or(128 * 1024);
+            loop {
+                let chunk_size = next_size;
+                next_size = chunk_iter.next().unwrap_or(1024 * 1024);
+                if offset >= size { break; }
+                if let Some(cb) = &producer_cb {
+                    if !cb(0) {
+                        let err = anyhow!("Upload cancelled");
+                        let _ = tx.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::Interrupted, err.to_string())));
+                        return Err(err);
+                    }
                 }
-                // Returning `false` aborts the upload (the user cancelled this transfer).
-                match &on_progress {
-                    Some(callback) => callback(delta),
-                    None => true,
+                let want = (chunk_size.min(size - offset)) as usize;
+                if buf.capacity() < want { buf.reserve(want - buf.capacity()); }
+                buf.resize(want, 0);
+                if let Err(e) = file.read_exact(&mut buf) {
+                    let err = anyhow!("Local file changed during upload: {e}");
+                    let _ = tx.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, err.to_string())));
+                    return Err(err);
                 }
-            }),
+                condensed.update(&buf);
+                mega_crypto::aes128_ctr_crypt(&aes_key, &iv8, offset, &mut buf);
+                offset += want as u64;
+                let chunk = bytes::Bytes::from(std::mem::replace(&mut buf, Vec::new()));
+                buf = Vec::with_capacity(next_size.min(size.saturating_sub(offset)) as usize);
+                if tx.blocking_send(Ok(chunk)).is_err() {
+                    return Err(anyhow!("Upload cancelled"));
+                }
+            }
+            Ok(condensed.finish())
+        });
+
+        let body = UploadBody { rx, limiter: self.upload_limiter.clone(), on_progress, sleep: None };
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build()?;
+        let http = async {
+            client.post(format!("{}/0", purl))
+                .header("content-length", size)
+                .body(reqwest::Body::wrap_stream(body))
+                .send()
+                .await
+                .map_err(|e| anyhow!("MEGA upload failed: {e}"))
         };
-        client
-            .upload_node(parent, name, size, reader, LastModified::Set(modified))
-            .await
-            .map_err(map_mega_error)?;
+
+        let (mac_res, http_res) = tokio::join!(producer, http);
+        let condensed_mac = mac_res.context("Upload task failed")??;
+        let resp = http_res?;
+        let status = resp.status();
+        let completion = resp.bytes().await.map_err(|e| anyhow!("MEGA upload completion failed: {e}"))?;
+        if !status.is_success() {
+            return Err(anyhow!("MEGA upload failed: HTTP {}", status));
+        }
+        let completion_handle = String::from_utf8_lossy(&completion).trim().to_string();
+        if completion_handle.is_empty() || completion_handle == "-" {
+            return Err(anyhow!("MEGA upload did not return a completion handle"));
+        }
+        let sparse_checksum = sparse_task.await.context("Checksum task failed")??;
+        let fingerprint = mega_crypto::fingerprint_serialize(&sparse_checksum, modified_ts);
+        let attr = mega_node::encrypt_attrs_with_fingerprint(name, &aes_key, &fingerprint)?;
+
+        file_key[24..32].copy_from_slice(&condensed_mac);
+        let enc_key = mega_crypto::encrypt_file_key_for_user(&file_key, &session.master_key);
+        let cmd = serde_json::json!({"a":"p","t": parent.handle, "n":[{"h": completion_handle, "t":0, "a":attr, "k": enc_key}], "i": mega_crypto::random_id(10)});
+        let _ = self.api.command(cmd).await.map_err(|e| map_api_error(e, false))?;
+        *self.nodes_cache.lock().await = None;
+
+        {
+            let mut total = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+            *total = total.saturating_add(size);
+        }
         Ok(size)
     }
 
-    async fn find_child_handle(client: &mega::Client, dir: &str, name: &str) -> anyhow::Result<Option<String>> {
-        let dir_handle = Self::find_handle(client, dir).await?;
-        let Some(dir_handle) = dir_handle else {
-            return Ok(None);
-        };
-        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-        let Some(parent) = nodes.get_node_by_handle(&dir_handle) else {
-            return Ok(None);
-        };
-        Ok(parent
-            .children()
-            .iter()
-            .filter_map(|h| nodes.get_node_by_handle(h))
-            .find(|n| n.name() == name)
-            .map(|n| n.handle().to_string()))
-    }
-
-    /// Downloads the node at `remote_path` to `local_path` through a temporary file in the same
-    /// folder, so an interrupted download never leaves a truncated file under the final name.
-    /// When `expected_sha256` is given the downloaded content is verified against it.
-    pub async fn download_file(
-        &self,
-        remote_path: &str,
-        local_path: &Path,
-        expected_sha256: Option<&str>,
-    ) -> anyhow::Result<u64> {
+    pub async fn download_file(&self, remote_path: &str, local_path: &Path, expected_sha256: Option<&str>) -> anyhow::Result<u64> {
         let expected = expected_sha256.filter(|h| !h.is_empty());
-        let guard = self.inner.lock().await;
-        let client = guard
-            .as_ref()
-            .context("Sign in to MEGA before restoring files")?;
-        let handle = Self::find_handle(client, remote_path)
-            .await?
-            .with_context(|| format!("Version is no longer available on MEGA: {}", remote_path))?;
-        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-        let node = nodes
-            .get_node_by_handle(&handle)
-            .context("MEGA version node is missing")?;
-        if let Some(parent) = local_path.parent() {
-            tokio::fs::create_dir_all(crate::util::long_path(parent)).await?;
-        }
-        let file_name = local_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "download".to_string());
-        let tmp = local_path.with_file_name(format!(
-            "{}.{}.{}.msu-part",
-            file_name,
-            std::process::id(),
-            TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
-        ));
+        let nodes = self.fetch_nodes(false).await?;
+        let node = nodes.resolve_path(remote_path).cloned().with_context(|| format!("Version is no longer available on MEGA: {}", remote_path))?;
+        let aes_key = node.aes_key.ok_or_else(|| anyhow!("MEGA node key missing"))?;
+        let iv8 = node.aes_iv.ok_or_else(|| anyhow!("MEGA node IV missing"))?;
+        let expected_mac = node.meta_mac;
+
+        let dl = self.api.command(serde_json::json!({"a":"g","g":1,"n": node.handle, "ssl": 2})).await.map_err(|e| map_api_error(e, false))?;
+        let url = dl.get("g").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("MEGA download URL missing"))?;
+
+        if let Some(parent) = local_path.parent() { tokio::fs::create_dir_all(crate::util::long_path(parent)).await?; }
+        let file_name = local_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".to_string());
+        let tmp = local_path.with_file_name(format!("{}.{}.{}.msu-part", file_name, std::process::id(), TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)));
         let tmp_lp = crate::util::long_path(&tmp);
         let dst_lp = crate::util::long_path(local_path);
+
         let result: anyhow::Result<u64> = async {
-            let file = tokio::fs::File::create(&tmp_lp).await?;
-            let mut writer = ThrottledWriter {
-                inner: file.compat_write(),
-                limiter: self.download_limiter.clone(),
-                delay: None,
-            };
-            client
-                .download_node(node, &mut writer)
-                .await
-                .map_err(map_mega_error)?;
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build()?;
+            let mut resp = client.get(url).send().await.map_err(|e| anyhow!("MEGA download failed: {e}"))?.error_for_status().map_err(|e| anyhow!("MEGA download failed: {e}"))?;
+            let mut writer = tokio::fs::File::create(&tmp_lp).await?;
+            let mut mac = mega_crypto::StreamingMac::new(&aes_key, &iv8);
+            let mut offset: u64 = 0;
+            let mut buf = Vec::with_capacity(256 * 1024);
+            while let Some(chunk) = resp.chunk().await.map_err(|e| anyhow!("MEGA download failed: {e}"))? {
+                if chunk.is_empty() { continue; }
+                let wait = self.download_limiter.reserve(chunk.len() as u64);
+                if !wait.is_zero() { tokio::time::sleep(wait).await; }
+                buf.clear();
+                buf.extend_from_slice(&chunk);
+                mega_crypto::aes128_ctr_crypt(&aes_key, &iv8, offset, &mut buf);
+                mac.update(&buf);
+                use tokio::io::AsyncWriteExt as _;
+                writer.write_all(&buf).await?;
+                offset += chunk.len() as u64;
+            }
+            use tokio::io::AsyncWriteExt as _;
             writer.flush().await?;
             drop(writer);
+
+            if node.size > 0 && offset != node.size {
+                return Err(anyhow!("MEGA download was incomplete (expected {} bytes, got {}). Nothing was changed on disk; try again.", node.size, offset));
+            }
+            if let Some(expected_mac) = expected_mac {
+                let actual_mac = mac.finish();
+                if actual_mac != expected_mac {
+                    return Err(anyhow!("The downloaded file failed MEGA's integrity check. Nothing was changed on disk; try again."));
+                }
+            }
             if let Some(expected) = expected {
                 let tmp_for_hash = tmp.clone();
-                let actual = tokio::task::spawn_blocking(move || crate::util::sha256_file(&tmp_for_hash))
-                    .await
-                    .context("Checksum task failed")??;
+                let actual = tokio::task::spawn_blocking(move || crate::util::sha256_file(&tmp_for_hash)).await.context("Checksum task failed")??;
                 if !actual.eq_ignore_ascii_case(expected) {
-                    return Err(anyhow!(
-                        "The downloaded file failed its integrity check (expected {}, got {}). Nothing was changed on disk; try again.",
-                        crate::util::short_hash(expected, 12),
-                        crate::util::short_hash(&actual, 12)
-                    ));
+                    return Err(anyhow!("The downloaded file failed its integrity check (expected {}, got {}). Nothing was changed on disk; try again.", crate::util::short_hash(expected, 12), crate::util::short_hash(&actual, 12)));
                 }
             }
             let size = tokio::fs::metadata(&tmp_lp).await?.len();
-            // Windows refuses to rename over an existing file; keep a backup so the original
-            // file is restored if replacing it fails.
             if tokio::fs::rename(&tmp_lp, &dst_lp).await.is_err() {
                 let bak = PathBuf::from(format!("{}.megasync-bak", dst_lp.to_string_lossy()));
                 let had_dst = dst_lp.exists();
-                if had_dst {
-                    let _ = tokio::fs::remove_file(&bak).await;
-                    tokio::fs::rename(&dst_lp, &bak).await?;
-                }
+                if had_dst { let _ = tokio::fs::remove_file(&bak).await; tokio::fs::rename(&dst_lp, &bak).await?; }
                 if let Err(e) = tokio::fs::rename(&tmp_lp, &dst_lp).await {
-                    if had_dst {
-                        let _ = tokio::fs::rename(&bak, &dst_lp).await;
-                    }
+                    if had_dst { let _ = tokio::fs::rename(&bak, &dst_lp).await; }
                     return Err(e.into());
                 }
-                if had_dst {
-                    let _ = tokio::fs::remove_file(&bak).await;
-                }
+                if had_dst { let _ = tokio::fs::remove_file(&bak).await; }
             }
             Ok(size)
-        }
-        .await;
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(&tmp_lp).await;
-        }
+        }.await;
+        if result.is_err() { let _ = tokio::fs::remove_file(&tmp_lp).await; }
         result
     }
 
-    /// Deletes the file or folder at `remote_path`. Returns `Ok(false)` when it is already gone
-    /// from MEGA (so callers can clean up their bookkeeping), `Ok(true)` when it was deleted now.
     pub async fn delete_file(&self, remote_path: &str) -> anyhow::Result<bool> {
-        let guard = self.inner.lock().await;
-        let client = guard.as_ref().context("Sign in to MEGA")?;
-        let Some(handle) = Self::find_handle(client, remote_path).await? else {
-            return Ok(false);
-        };
-        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-        let Some(node) = nodes.get_node_by_handle(&handle) else {
-            return Ok(false);
-        };
-        match client.delete_node(node).await {
-            Ok(()) => Ok(true),
-            Err(mega::Error::MegaError { code: mega::ErrorCode::ENOENT, .. }) => Ok(false),
-            Err(e) => Err(map_mega_error(e)),
+        let nodes = self.fetch_nodes(false).await?;
+        let Some(node) = nodes.resolve_path(remote_path).cloned() else { return Ok(false); };
+        let r = self.api.command(serde_json::json!({"a":"d","n": node.handle, "i": mega_crypto::random_id(10)})).await;
+        match r {
+            Ok(_) => { *self.nodes_cache.lock().await = None; Ok(true) }
+            Err(e) => {
+                if let Some(code) = mega_api::err_code(&e) { if code == ErrorCode::NotFound { return Ok(false); } }
+                Err(map_api_error(e, false))
+            }
         }
     }
 
     pub async fn rename_folder(&self, old_path: &str, new_path: &str) -> anyhow::Result<bool> {
-        let guard = self.inner.lock().await;
-        let client = guard.as_ref().context("Sign in to MEGA")?;
-        let handle = match Self::find_handle(client, old_path).await? {
-            Some(handle) => handle,
-            None => return Ok(false),
-        };
-        if Self::find_handle(client, new_path).await?.is_some() {
-            return Ok(false);
-        }
-        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-        let node = nodes
-            .get_node_by_handle(&handle)
-            .context("MEGA node is missing")?;
+        let nodes = self.fetch_nodes(false).await?;
+        let Some(node) = nodes.resolve_path(old_path).cloned() else { return Ok(false); };
         let old_norm = Self::normalize_path(old_path);
         let new_norm = Self::normalize_path(new_path);
         let (old_parent, _) = old_norm.rsplit_once('/').unwrap_or(("", ""));
         let (new_parent, name) = new_norm.rsplit_once('/').unwrap_or(("", ""));
-        if name.is_empty() || old_parent != new_parent {
-            return Err(anyhow!("MEGA folder rename requires the same parent folder and a non-empty name."));
-        }
-        client
-            .rename_node(node, name)
-            .await
-            .map_err(map_mega_error)?;
+        if name.is_empty() || old_parent != new_parent { return Err(anyhow!("MEGA folder rename requires the same parent folder and a non-empty name.")); }
+        if nodes.resolve_path(&new_norm).is_some() { return Ok(false); }
+        let Some(aes_key) = node.aes_key else { return Err(anyhow!("MEGA node key missing")); };
+        let attr = mega_node::encrypt_attrs(name, &aes_key)?;
+        self.api.command(serde_json::json!({"a":"a","n": node.handle, "attr": attr, "i": mega_crypto::random_id(10)})).await.map_err(|e| map_api_error(e, false))?;
+        *self.nodes_cache.lock().await = None;
         Ok(true)
     }
 
+    #[allow(dead_code)]
     pub async fn list_children(&self, remote_path: &str) -> anyhow::Result<Vec<(String, bool, u64)>> {
-        let guard = self.inner.lock().await;
-        let client = guard.as_ref().context("Sign in to MEGA")?;
-        let handle = Self::find_handle(client, remote_path)
-            .await?
-            .context("MEGA folder is missing")?;
-        let nodes = client.fetch_own_nodes().await.map_err(map_mega_error)?;
-        let node = nodes
-            .get_node_by_handle(&handle)
-            .context("MEGA folder node is missing")?;
+        let nodes = self.fetch_nodes(false).await?;
+        let node = nodes.resolve_path(remote_path).cloned().context("MEGA folder is missing")?;
         let mut out = Vec::new();
-        for child_handle in node.children() {
-            if let Some(child) = nodes.get_node_by_handle(child_handle) {
-                out.push((
-                    child.name().to_string(),
-                    child.kind().is_folder(),
-                    child.size(),
-                ));
-            }
+        for child in nodes.children_of(&node.handle) {
+            out.push((child.name.clone(), child.kind.is_folder(), child.size));
         }
         Ok(out)
     }
 }
 
-/// A pending speed-limit pause. Boxed because `tokio::time::Sleep` is not `Unpin`.
-type Delay = std::pin::Pin<Box<tokio::time::Sleep>>;
+/// Bounded streaming HTTP body: consumes encrypted chunks from a producer task, applies
+/// the upload rate limit and reports progress/cancellation on each chunk.
+struct UploadBody {
+    rx: tokio::sync::mpsc::Receiver<std::result::Result<bytes::Bytes, std::io::Error>>,
+    limiter: Arc<RateLimiter>,
+    on_progress: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
 
-/// Polls the pending speed-limit pause, if any. Returns `Pending` while the pause is still active.
-fn poll_delay(delay: &mut Option<Delay>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-    if let Some(sleep) = delay.as_mut() {
-        match std::future::Future::poll(sleep.as_mut(), cx) {
-            std::task::Poll::Ready(()) => *delay = None,
-            std::task::Poll::Pending => return std::task::Poll::Pending,
+impl futures::Stream for UploadBody {
+    type Item = std::result::Result<bytes::Bytes, std::io::Error>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(sleep) = self.sleep.as_mut() {
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => self.sleep = None,
+            }
         }
-    }
-    std::task::Poll::Ready(())
-}
-
-/// Starts a pause of `wait` and registers `cx`'s waker so the task wakes when it ends.
-fn schedule_delay(slot: &mut Option<Delay>, wait: Duration, cx: &mut std::task::Context<'_>) {
-    if wait.is_zero() {
-        return;
-    }
-    let mut sleep: Delay = Box::pin(tokio::time::sleep(wait));
-    if std::future::Future::poll(sleep.as_mut(), cx).is_pending() {
-        *slot = Some(sleep);
-    }
-}
-
-struct ProgressReader<R> {
-    inner: R,
-    /// Optional speed limiter polled after every chunk.
-    limiter: Option<Arc<RateLimiter>>,
-    delay: Option<Delay>,
-    /// Called with the number of bytes read by each successful poll (a delta, not a running total).
-    /// Returning `false` stops the transfer with an `Interrupted` I/O error.
-    on_progress: Box<dyn Fn(u64) -> bool + Send + Sync>,
-}
-
-impl<R: futures::io::AsyncRead + Unpin> futures::io::AsyncRead for ProgressReader<R> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut [u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let this = &mut *self;
-        // Throttle: while the speed-limit pause is running, do not read the next chunk yet.
-        if poll_delay(&mut this.delay, cx).is_pending() {
-            return std::task::Poll::Pending;
-        }
-        let pinned = std::pin::Pin::new(&mut this.inner);
-        match pinned.poll_read(cx, buf) {
-            std::task::Poll::Ready(Ok(n)) => {
-                if n > 0 {
-                    if !(this.on_progress)(n as u64) {
-                        return std::task::Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "transfer cancelled",
-                        )));
-                    }
-                    if let Some(limiter) = &this.limiter {
-                        let wait = limiter.reserve(n as u64);
-                        schedule_delay(&mut this.delay, wait, cx);
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let n = chunk.len() as u64;
+                if let Some(cb) = &self.on_progress {
+                    if !cb(n) {
+                        return Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "transfer cancelled"))));
                     }
                 }
-                std::task::Poll::Ready(Ok(n))
+                let wait = self.limiter.reserve(n);
+                if !wait.is_zero() {
+                    let mut sleep = Box::pin(tokio::time::sleep(wait));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        self.sleep = Some(sleep);
+                    }
+                }
+                Poll::Ready(Some(Ok(chunk)))
             }
-            other => other,
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-/// Wrapper around the download writer that pauses between chunks to honour the download speed
-/// limit.
-struct ThrottledWriter<W> {
-    inner: W,
-    limiter: Arc<RateLimiter>,
-    delay: Option<Delay>,
-}
-
-impl<W: futures::io::AsyncWrite + Unpin> futures::io::AsyncWrite for ThrottledWriter<W> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let this = &mut *self;
-        if poll_delay(&mut this.delay, cx).is_pending() {
-            return std::task::Poll::Pending;
-        }
-        let res = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
-        if let std::task::Poll::Ready(Ok(n)) = &res {
-            let wait = this.limiter.reserve(*n as u64);
-            schedule_delay(&mut this.delay, wait, cx);
-        }
-        res
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let this = &mut *self;
-        if poll_delay(&mut this.delay, cx).is_pending() {
-            return std::task::Poll::Pending;
-        }
-        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
-    }
-
-    fn poll_close(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let this = &mut *self;
-        if poll_delay(&mut this.delay, cx).is_pending() {
-            return std::task::Poll::Pending;
-        }
-        std::pin::Pin::new(&mut this.inner).poll_close(cx)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[test]
-    fn normalize_path_handles_separators() {
-        assert_eq!(MegaClient::normalize_path(" \\a\\b/ "), "/a/b");
-        assert_eq!(MegaClient::normalize_path("//"), "/");
-    }
-
-    #[test]
-    fn progress_reader_reports_deltas() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let seen = Arc::new(AtomicU64::new(0));
-        let calls = Arc::new(AtomicU64::new(0));
-        let (s, c) = (seen.clone(), calls.clone());
-        let mut reader = ProgressReader {
-            inner: futures::io::Cursor::new(vec![7u8; 10_000]),
-            limiter: None,
-            delay: None,
-            on_progress: Box::new(move |d| {
-                s.fetch_add(d, Ordering::SeqCst);
-                c.fetch_add(1, Ordering::SeqCst);
-                true
-            }),
-        };
-        let mut out = Vec::new();
-        futures::executor::block_on(reader.read_to_end(&mut out)).unwrap();
-        assert_eq!(out.len(), 10_000);
-        assert_eq!(seen.load(Ordering::SeqCst), 10_000); // sum of deltas == file size
-    }
-
-    #[test]
-    fn progress_reader_stops_when_callback_returns_false() {
-        let mut reader = ProgressReader {
-            inner: futures::io::Cursor::new(vec![1u8; 64]),
-            limiter: None,
-            delay: None,
-            on_progress: Box::new(|_| false),
-        };
-        let mut out = Vec::new();
-        let err = futures::executor::block_on(reader.read_to_end(&mut out)).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn rate_limiter_is_unlimited_by_default_and_paces_bytes() {
-        let limiter = RateLimiter::new();
-        assert_eq!(limiter.limit_kbps(), 0);
-        assert_eq!(limiter.reserve(1_000_000), Duration::ZERO);
-
-        limiter.set_kbps(100); // 100 KB/s = 102_400 bytes/s
-        assert_eq!(limiter.limit_kbps(), 100);
-        let t0 = Instant::now();
-        // First chunk: the schedule starts "now", so it waits one chunk's worth.
-        let first = limiter.reserve_at(102_400, t0);
-        assert!((first.as_millis() as i64 - 1000).abs() <= 2, "{:?}", first);
-        // A second chunk reserved immediately is queued behind the first: 1 s + 1 s.
-        let second = limiter.reserve_at(102_400, t0);
-        assert!((second.as_millis() as i64 - 2000).abs() <= 2, "{:?}", second);
-        // After the connection sat idle longer than the schedule, it starts fresh.
-        let later = limiter.reserve_at(102_400, t0 + Duration::from_secs(30));
-        assert!((later.as_millis() as i64 - 1000).abs() <= 2, "{:?}", later);
-        // Zero removes the limit again.
-        limiter.set_kbps(0);
-        assert_eq!(limiter.reserve_at(1_000_000, t0), Duration::ZERO);
-    }
-
-    #[tokio::test]
-    async fn throttled_reader_and_writer_slow_transfers_down() {
-        // 64 KB/s: reading 32 KB must take roughly half a second.
-        let limiter = Arc::new(RateLimiter::new());
-        limiter.set_kbps(64);
-        let mut reader = ProgressReader {
-            inner: futures::io::Cursor::new(vec![0u8; 32 * 1024]),
-            limiter: Some(limiter.clone()),
-            delay: None,
-            on_progress: Box::new(|_| true),
-        };
-        let start = Instant::now();
-        let mut out = Vec::new();
-        reader.read_to_end(&mut out).await.unwrap();
-        let read_elapsed = start.elapsed();
-        assert_eq!(out.len(), 32 * 1024);
-        assert!(read_elapsed >= Duration::from_millis(400), "read took {:?}", read_elapsed);
-
-        // Same for a throttled download writer.
-        let mut writer = ThrottledWriter {
-            inner: Vec::new(),
-            limiter,
-            delay: None,
-        };
-        let start = Instant::now();
-        for _ in 0..8 {
-            writer.write_all(&[1u8; 4096]).await.unwrap();
-        }
-        writer.flush().await.unwrap();
-        let write_elapsed = start.elapsed();
-        assert_eq!(writer.inner.len(), 32 * 1024);
-        assert!(write_elapsed >= Duration::from_millis(400), "write took {:?}", write_elapsed);
-    }
-}
-
-#[cfg(test)]
-mod error_tests {
-    use super::*;
-
-    #[test]
-    fn session_errors_are_typed_not_text_matched() {
-        let expired = map_mega_error(mega::Error::MegaError { code: mega::ErrorCode::ESID });
-        assert!(is_session_error(&expired));
-        let missing = map_mega_error(mega::Error::MegaError { code: mega::ErrorCode::ENOENT });
-        assert!(!is_session_error(&missing));
-        // A path that merely contains "-15" or "session" must not be treated as an expired session.
-        let text = anyhow!("size-1500-session-file.txt failed");
-        assert!(!is_session_error(&text));
     }
 }
