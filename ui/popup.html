@@ -741,13 +741,13 @@
         return r;
       }
 
-      function drawStatus(signed, full) {
+      function drawStatus(signed, paused, full) {
         const box = $('state');
         let cls = 'off', icon = ICON.off, text = 'Not signed in';
         if (!signed && s.sessionExpired) { cls = 'warn'; icon = ICON.warn; text = 'Session expired'; box.title = 'Sign in again in the app'; }
         else if (signed) {
           if (s.status === 3) { cls = 'err'; icon = ICON.warn; text = 'Sync error'; box.title = s.statusText || ''; }
-          else if (s.status === 2) { cls = 'paused'; icon = ICON.pause; text = 'Paused'; }
+          else if (paused || s.status === 2) { cls = 'paused'; icon = ICON.pause; text = 'Paused'; }
           else if (s.status === 1) { cls = 'sync'; icon = ICON.sync; text = 'Syncing'; }
           else if (full) { cls = 'warn'; icon = ICON.warn; text = 'Storage full'; }
           else { cls = 'ok'; icon = ICON.check; text = 'Up to date'; }
@@ -782,52 +782,137 @@
         $('pause').hidden = !signed;
         $('startup').textContent = c.startWithWindows ? 'Start with Windows: On' : 'Start with Windows: Off';
 
-        drawStatus(signed, total > 0 && used >= total);
+        drawStatus(signed, paused, total > 0 && used >= total);
 
+        drawList(signed, s.recent || []);
+      }
+
+      // Keyed list for the popup: rows that did not change keep their DOM node, and a running
+      // transfer only gets its percentage text and bar width patched. Status updates arrive
+      // many times per second while uploading, so rebuilding the whole list every time made the
+      // popup look like it was refreshing constantly.
+      const listCache = { mode: '', rows: new Map() };
+
+      function drawList(signed, recent) {
         const list = $('list');
         const top = list.scrollTop;
-        const recent = s.recent || [];
-        const nodes = [];
-
+        const specs = [];
+        let mode;
         if (tab === 'notifications') {
+          mode = 'notifications';
           recent.filter(x => (x.level || 'info') !== 'info').slice(0, 60).forEach(x => {
             const cls = x.level === 'error' ? 'error' : 'warn';
-            const r = el('div', 'row ' + cls);
-            r.innerHTML =
-              `<div class="st">${ICON.warn}</div>` +
-              `<div class="text"><div class="nm"><span title="${esc(x.message)}">${esc(x.message)}</span></div>` +
-              `<small>${esc((x.path && !emailLike(x.path) ? name(x.path) + ' · ' : '') + ago(x.timeUtc))}</small></div>`;
-            nodes.push(r);
+            const base = 'n|' + cls + '|' + x.message + '|' + (x.path || '') + '|' + x.timeUtc;
+            specs.push({
+              key: 'n|' + (x.timeUtc || '') + '|' + (x.level || '') + '|' + (x.message || '') + '|' + (x.path || ''),
+              base,
+              make: () => {
+                const r = el('div', 'row ' + cls);
+                r.innerHTML =
+                  `<div class="st">${ICON.warn}</div>` +
+                  `<div class="text"><div class="nm"><span title="${esc(x.message)}">${esc(x.message)}</span></div>` +
+                  `<small>${esc((x.path && !emailLike(x.path) ? name(x.path) + ' · ' : '') + ago(x.timeUtc))}</small></div>`;
+                return r;
+              }
+            });
           });
-          if (!nodes.length) nodes.push(el('div', 'empty', ICON.bell + 'No notifications'));
         } else {
           let items = (s.transfers || []);
+          let source = 'live';
           if (!items.length) {
+            source = 'history';
             items = recent
               .filter(x => x.path && !emailLike(x.path) && /^Snapshot saved/i.test(x.message || ''))
               .slice(0, 40)
               .map(x => ({ state: 'done', name: name(x.path), path: x.path, finishedUtc: x.timeUtc }));
           }
+          mode = 'transfers|' + source;
           items.slice(0, 60).forEach(t => {
+            const title = t.name || name(t.path);
+            const key = 't|' + (t.id != null ? t.id : (t.state + '|' + (t.path || t.name || '') + '|' + (t.finishedUtc || '')));
             if (t.state === 'active') {
               const total2 = (Number(t.size) || 0) * 2;
               const p = total2 > 0 ? Math.max(0, Math.min(99, Math.round((Number(t.done) || 0) * 100 / total2))) : 0;
-              nodes.push(row('active', t.name || name(t.path), `Uploading${total2 > 0 ? ' · ' + p + '%' : ''}`, ICON.sync,
-                `<div class="bar"><i style="width:${p}%"></i></div>`));
+              const base = 'active|' + title + '|' + total2;
+              specs.push({
+                key, base, sig: base + '|' + p,
+                make: () => {
+                  const r = row('active', title, `Uploading${total2 > 0 ? ' · ' + p + '%' : ''}`, ICON.sync,
+                    `<div class="bar"><i style="width:${p}%"></i></div>`);
+                  r._txBar = r.querySelector('.bar i');
+                  r._txPct = p;
+                  return r;
+                },
+                patch: (r) => {
+                  if (r._txPct !== p) {
+                    r._txPct = p;
+                    if (r._txBar) r._txBar.style.width = p + '%';
+                  }
+                  const sm = r.querySelector('small');
+                  const text = `Uploading${total2 > 0 ? ' · ' + p + '%' : ''}`;
+                  if (sm && sm.textContent !== text) sm.textContent = text;
+                }
+              });
             } else if (t.state === 'queued') {
-              nodes.push(row('queued', t.name || name(t.path), 'Waiting to upload', ICON.arrows));
+              specs.push({ key, base: 'queued|' + title, make: () => row('queued', title, 'Waiting to upload', ICON.arrows) });
             } else if (t.state === 'cancelled') {
-              nodes.push(row('failed', t.name || name(t.path), 'Cancelled', ICON.warn));
+              specs.push({ key, base: 'cancelled|' + title, make: () => row('failed', title, 'Cancelled', ICON.warn) });
             } else if (t.state === 'failed') {
-              nodes.push(row('failed', t.name || name(t.path), 'Failed · ' + (t.error || 'Unknown error'), ICON.warn));
+              specs.push({ key, base: 'failed|' + title + '|' + (t.error || ''), make: () => row('failed', title, 'Failed · ' + (t.error || 'Unknown error'), ICON.warn) });
             } else {
-              nodes.push(row('done', t.name || name(t.path), '↑ Transfer completed ' + ago(t.finishedUtc), ICON.tick));
+              specs.push({ key, base: 'done|' + title + '|' + (t.finishedUtc || ''), make: () => row('done', title, '↑ Transfer completed ' + ago(t.finishedUtc), ICON.tick) });
             }
           });
-          if (!nodes.length) nodes.push(el('div', 'empty', ICON.arrows + (signed ? 'No transfers yet' : 'Sign in to start syncing')));
         }
-        list.replaceChildren(...nodes);
-        list.scrollTop = top;
+        if (mode !== listCache.mode) {
+          listCache.mode = mode;
+          listCache.rows.clear();
+        }
+        const nodes = [];
+        const seen = new Set();
+        if (!specs.length) {
+          const emptyKey = 'empty|' + mode + '|' + (signed ? 'in' : 'out');
+          let entry = listCache.rows.get(emptyKey);
+          if (!entry) {
+            entry = { base: '', sig: '', node: el('div', 'empty', tab === 'notifications' ? ICON.bell + 'No notifications' : ICON.arrows + (signed ? 'No transfers yet' : 'Sign in to start syncing')) };
+            listCache.rows.set(emptyKey, entry);
+          }
+          seen.add(emptyKey);
+          nodes.push(entry.node);
+        }
+        specs.forEach((spec) => {
+          const sig = spec.sig || spec.base;
+          let entry = listCache.rows.get(spec.key);
+          if (entry && entry.base === spec.base) {
+            if (entry.sig !== sig) {
+              if (spec.patch) spec.patch(entry.node);
+              else { entry = null; }
+              if (entry) entry.sig = sig;
+            }
+          } else {
+            entry = null;
+          }
+          if (!entry) {
+            entry = { base: spec.base, sig, node: spec.make() };
+            listCache.rows.set(spec.key, entry);
+          }
+          seen.add(spec.key);
+          nodes.push(entry.node);
+        });
+        for (const k of Array.from(listCache.rows.keys())) {
+          if (!seen.has(k)) listCache.rows.delete(k);
+        }
+        const cur = list.children;
+        let same = cur.length === nodes.length;
+        if (same) {
+          for (let i = 0; i < nodes.length; i++) {
+            if (cur[i] !== nodes[i]) { same = false; break; }
+          }
+        }
+        if (!same) {
+          list.replaceChildren(...nodes);
+          list.scrollTop = top;
+        }
       }
 
       if (events.listen) events.listen('status', e => apply({ data: e.payload })).catch(() => { });
