@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -189,6 +190,25 @@ impl TransferTracker {
     pub fn clear_finished(&mut self) {
         self.items.retain(|t| t.is_running());
         self.last_raise = None;
+    }
+
+    /// Cancels every queued/active transfer. Used when pausing sync so uploads stop immediately
+    /// instead of continuing in the background.
+    pub fn cancel_running(&mut self) -> usize {
+        let mut n = 0usize;
+        for item in &mut self.items {
+            if item.is_running() {
+                item.cancelled.store(true, Ordering::SeqCst);
+                item.state = "cancelled";
+                item.error = None;
+                item.finished_utc = Some(iso_now());
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.trim();
+        }
+        n
     }
 
     /// Number of failed/cancelled items, keyed by nothing in particular; used only by tests.
