@@ -710,9 +710,19 @@ impl SyncEngine {
         let permit = sem.acquire_owned().await;
         let outcome: Result<(), anyhow::Error> = match permit {
             Err(_) => Err(anyhow!("Upload queue was closed")),
-            Ok(_permit) => self
-                .run_upload(&folder, &file, &local, reason, known_hash, &key, tx)
-                .await,
+            Ok(_permit) => {
+                if self.is_paused() {
+                    self.transfers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancel(tx);
+                    self.defer_after_cancel(&file, &key).await;
+                    Ok(())
+                } else {
+                    self.run_upload(&folder, &file, &local, reason, known_hash, &key, tx)
+                        .await
+                }
+            }
         };
         // `outcome` is handled inside run_upload for every real upload; only a closed queue gets
         // here with an error.
@@ -866,23 +876,29 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// After a user cancel the change is kept pending but not retried immediately, so the file
-    /// is not uploaded again the next second.
+    /// After a user cancel/pause the change is kept pending. When paused we leave it ready to
+    /// resume immediately; when cancelled manually we apply a short cooldown to avoid a tight loop.
     async fn defer_after_cancel(&self, file: &FileRow, key: &str) {
+        let paused = self.is_paused();
         let cooldown = self.settings_snapshot().snapshot_cooldown_minutes.max(5) as i64;
         if let Ok(Some(mut current)) = self.db.get_file(file.id) {
             current.state = "Pending".to_string();
             current.pending_snapshot = true;
-            current.next_snapshot_allowed_utc = Some((Utc::now() + chrono::Duration::minutes(cooldown)).to_rfc3339());
+            current.next_snapshot_allowed_utc = if paused {
+                None
+            } else {
+                Some((Utc::now() + chrono::Duration::minutes(cooldown)).to_rfc3339())
+            };
             current.updated_utc = Some(now_iso());
             let _ = self.db.upsert_file(&current);
         }
         self.fail_counts.lock().await.remove(key);
-        let _ = self.db.add_activity(
-            "info",
-            &format!("Upload cancelled; it will be retried in about {} minutes or when you press Retry", cooldown),
-            Some(&file.rel_path),
-        );
+        let msg = if paused {
+            "Upload paused; it will resume when sync resumes.".to_string()
+        } else {
+            format!("Upload cancelled; it will be retried in about {} minutes or when you press Retry", cooldown)
+        };
+        let _ = self.db.add_activity("info", &msg, Some(&file.rel_path));
     }
 
     /// Cancels a queued or running transfer. Returns true when the transfer was still running.
@@ -942,7 +958,9 @@ impl SyncEngine {
     ) -> anyhow::Result<()> {
         let settings = self.settings_snapshot();
         let size = crate::util::metadata_async(local).await?.len();
-        let quota = self.mega.status().await;
+        // Cached quota: the account card is refreshed at most every 30 s in the background, so
+        // checking free space before each upload does not add an extra round trip to MEGA.
+        let quota = self.mega.cached_status().await;
         if quota.storage_total > 0 && quota.storage_used.saturating_add(size) > quota.storage_total {
             return Err(anyhow!("MEGA storage is full. Free up space or upgrade your plan; uploads will retry automatically."));
         }
@@ -1266,7 +1284,12 @@ impl SyncEngine {
         if expected.is_empty() {
             return None;
         }
-        let current = self.mega.status().await.email?;
+        // Use the cached account info (refreshed every 30 s) and only ask MEGA directly when it
+        // has never been loaded, so this per-upload check stays free in the normal case.
+        let current = match self.mega.cached_status().await.email {
+            Some(email) => email,
+            None => self.mega.status().await.email?,
+        };
         if expected.eq_ignore_ascii_case(current.trim()) {
             None
         } else {
@@ -1401,6 +1424,18 @@ impl SyncEngine {
             let snapshot = settings.clone();
             settings::save_settings(&snapshot)?;
             settings::save_to_db(&self.db, &snapshot)?;
+        }
+        if paused {
+            // Stop queued/active uploads immediately; they are marked cancelled and will be
+            // re-queued on the next scan/resume (files remain pending).
+            let cancelled = self
+                .transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel_running();
+            if cancelled > 0 {
+                logger::log("info", &format!("Paused: cancelled {} active transfer(s)", cancelled), None);
+            }
         }
         self.db.add_activity("info", if paused { "Sync paused" } else { "Sync resumed" }, None)?;
         self.emit_status().await;
